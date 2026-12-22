@@ -138,11 +138,14 @@ async function clean(jobs, { remove, dryRun, force, json }) {
       }
       if (dryRun) continue;
 
-      const before = Object.keys(await readMetadata(source, kind));
+      const before = await readMetadata(source, kind);
       await mkdir(dirname(target), { recursive: true });
       await cleanFile(source, target, kind, remove);
-      result.removed = before.filter((key) => !remove || remove.has(classifyKey(key))).length;
       result.residual = await residual(target, kind, remove);
+      result.removedFields = Object.entries(before)
+        .map(([key, value]) => ({ key, value, category: classifyKey(key) }))
+        .filter(({ key, category }) => (!remove || remove.has(category)) && !result.residual.includes(key));
+      result.removed = result.removedFields.length;
     } catch (error) {
       result.error = error.message;
     }

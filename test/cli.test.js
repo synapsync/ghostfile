@@ -67,8 +67,15 @@ test("--keep removes everything else", async () => {
   const photo = join(scratch(), "photo.jpg");
   await makePhoto(photo);
 
-  assert.equal(ghostfile("clean", photo, "--keep", "author").status, 0);
+  const result = ghostfile("clean", photo, "--keep", "author", "--json");
+  assert.equal(result.status, 0);
+  const [{ removed, removedFields }] = JSON.parse(result.stdout);
 
+  assert.equal(removed, removedFields.length);
+  assert.deepEqual(removedFields.find((field) => field.key === "Make"), {
+    key: "Make", value: "Canon", category: "device",
+  });
+  assert.ok(!removedFields.some((field) => field.key === "Artist"), "kept fields are not reported");
   assert.deepEqual(keys(photo.replace(".jpg", "-clean.jpg")), ["Artist"]);
 });
 

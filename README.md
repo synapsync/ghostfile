@@ -19,7 +19,8 @@ verified against a pinned checksum. Set `GHOSTFILE_NO_DOWNLOAD=1` to forbid it.
 
 ## For AI agents
 
-Every command takes `--json`. The package ships a skill that teaches an agent
+Every command takes `--json`; `clean` lists what it took out in `removedFields`.
+The package ships a skill that teaches an agent
 when and how to use it:
 
 ```sh

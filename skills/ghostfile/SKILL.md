@@ -38,8 +38,9 @@ which is the right default when the user just says "clean it".
 A file is written as `name-clean.ext` next to the original, a folder as
 `folder_clean/`. `-o <folder>` changes that. `--dry-run` shows the plan.
 
-Each result has `output`, `removed` and `residual`. Report success only when
-there is no `error` and `residual` is empty. After cleaning, give the user the
+Each result has `output`, `removedFields` (`{key, value, category}`, what the
+original had and the copy no longer does), `removed` (their count) and
+`residual`. Report success only when there is no `error` and `residual` is empty. After cleaning, give the user the
 `output` path: that copy is the one to share, not the original.
 
 If an output already exists, ask before using `--force`.
