@@ -1,0 +1,39 @@
+{
+  "name": "ghostfile",
+  "version": "0.1.0",
+  "description": "See and remove the metadata in your photos and videos (GPS, camera, dates, author). Runs locally: nothing is uploaded.",
+  "type": "module",
+  "bin": {
+    "ghostfile": "bin/ghostfile.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=18.11"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "metadata",
+    "exif",
+    "gps",
+    "privacy",
+    "cli",
+    "photos",
+    "video"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joisephdev/assets-metadata-remover.git",
+    "directory": "packages/cli"
+  },
+  "optionalDependencies": {
+    "exiftool-vendored.exe": "^13.0.0",
+    "exiftool-vendored.pl": "^13.0.0"
+  }
+}
