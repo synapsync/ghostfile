@@ -288,7 +288,7 @@ export const ffprobe = async (path) =>
   JSON.parse(
     await callVideo(
       "ffprobe",
-      ["-v", "error", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", path],
+      ["-v", "error", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path],
       "ffprobe could not run.",
     ),
   );

@@ -4,7 +4,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import { parseArgs } from "node:util";
 
 import { CATEGORIES, classifyKey, parseCategories } from "./categories.js";
-import { cleanFile, isDataTrackKey, kindOf, locationOf, readMetadata, readMetadataWithProbe, residual } from "./media.js";
+import { alwaysDropped, cleanFile, kindOf, locationOf, readMetadata, readMetadataWithProbe, residual } from "./media.js";
 import { closeExiftool, MissingTool } from "./tools.js";
 
 const VIDEO_CONCURRENCY = Math.max(2, Math.min(os.availableParallelism?.() ?? os.cpus().length, 4));
@@ -192,8 +192,9 @@ async function clean(jobs, { remove, dryRun, force, json }) {
       result.residual = await residual(target, kind, remove);
       result.removedFields = Object.entries(before)
         .map(([key, value]) => ({ key, value, category: classifyKey(key) }))
-        // Data tracks are dropped whatever the selection, so they are always listed.
-        .filter(({ key, category }) => !remove || remove.has(category) || isDataTrackKey(key))
+        // Data tracks, XMP, chapters and attachments are dropped from a video
+        // whatever the selection, so they are always listed.
+        .filter(({ key, category }) => !remove || remove.has(category) || alwaysDropped(before, key))
         .filter(({ key }) => !result.residual.includes(key));
       result.removed = result.removedFields.length;
     } catch (error) {

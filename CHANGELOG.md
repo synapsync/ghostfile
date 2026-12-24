@@ -11,6 +11,8 @@ Releases after 0.1.1 are listed in
   where they were hidden
 - `read` reports the data tracks in a video, such as GPS telemetry, which
   `clean` removes
+- `read` shows the XMP in videos (including GPS location), chapter titles,
+  attached files and cover art, which `clean` removes
 - `clean` removes the camera, author and software tags that stayed in TIFF files
 
 ## 0.1.1

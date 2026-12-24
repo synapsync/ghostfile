@@ -12,7 +12,7 @@
   "categoryPatterns": [
     [
       "thumbnail",
-      "(thumbnail|preview|jpgfromraw|otherimage|photoshopthumbnail)"
+      "(thumbnail|preview|jpgfromraw|otherimage|photoshopthumbnail|^cover art$)"
     ],
     [
       "location",
@@ -36,7 +36,7 @@
     ],
     [
       "description",
-      "^(imagedescription|description|title|comment|usercomment|caption|keywords|subject|headline|xp(comment|title|keywords|subject)|label|rating|synopsis|genre|show|episode|network|lyrics|category|instructions)"
+      "^(chapter \\d+$|imagedescription|description|title|comment|usercomment|caption|keywords|subject|headline|xp(comment|title|keywords|subject)|label|rating|synopsis|genre|show|episode|network|lyrics|category|instructions)"
     ]
   ],
   "imageExtensions": [
