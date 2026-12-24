@@ -3,6 +3,16 @@
 Releases after 0.1.1 are listed in
 [GitHub releases](https://github.com/synapsync/ghostfile/releases).
 
+## Unreleased
+
+- A cleaned image now reads as clean: fields that are part of the image format
+  (palette, transparency, colour, animation and layout) are no longer reported
+- XMP, PNG text and HEIF keys that reuse one of those names are now reported,
+  where they were hidden
+- `read` reports the data tracks in a video, such as GPS telemetry, which
+  `clean` removes
+- `clean` removes the camera, author and software tags that stayed in TIFF files
+
 ## 0.1.1
 
 - PNG print resolution is no longer reported as metadata
