@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 
 import { nextVersion } from "../scripts/next-version.js";
 import { classifyKey, parseCategories } from "../src/categories.js";
@@ -89,6 +90,156 @@ test("folders are mirrored and existing copies are not overwritten", async () =>
   assert.ok(existsSync(join(`${root}_clean`, "sub", "a.jpg")));
   assert.equal(ghostfile("clean", root).status, 1);
   assert.equal(ghostfile("clean", root, "--force").status, 0);
+});
+
+// Tiny files made with ImageMagick: 2x2 pixels (HEIC: 96x64), no metadata, only
+// the fields each format needs to be decoded (palette, animation, colour...).
+const FORMAT_SAMPLES = {
+  "gif":
+    "R0lGODlhAgACAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwECAAAh+QQACgAAACwAAAAAAgACAAACAoRRACH5BAAKAAAALAAAAAACAAIAgAAA/wAAAAIChFEAOw==",
+  "webp":
+    "UklGRsAAAABXRUJQVlA4WAoAAAACAAAAAQAAAQAAQU5JTQYAAAD/////AABBTk1GSAAAAAAAAAAAAAEAAAEAAGQAAAJWUDggMAAAANABAJ0BKgIAAgACADQloAJ0ugH4AAOwAP7wxAv/ILlhdcjX/yA/5Af8gP/48gAAAEFOTUZEAAAAAAAAAAAAAQAAAQAAZAAAAFZQOCAsAAAAlAEAnQEqAgACAAAANCWgAnS6AAOYAP75k2//kB//kB//kB//ID/iF3sgMAA=",
+  "tif":
+    "SUkqABYAAAB42vvPAAL/wSQAEfoB/xAAAAEDAAEAAAACAAAAAQEDAAEAAAACAAAAAgEDAAMAAADcAAAAAwEDAAEAAAAIAAAABgEDAAEAAAACAAAACgEDAAEAAAABAAAAEQEEAAEAAAAIAAAAEgEDAAEAAAABAAAAFQEDAAEAAAADAAAAFgEDAAEAAAACAAAAFwEEAAEAAAAOAAAAHAEDAAEAAAABAAAAKQEDAAIAAAAAAAEAPQEDAAEAAAACAAAAPgEFAAIAAAASAQAAPwEFAAYAAADiAAAAAAAAAAgACAAIAIXrUQAAAIAAw/WoAAAAAALNzEwAAAAAAc3MTAAAAIAAzcxMAAAAAAKPwvUAAAAAEDcaoAAAAAACK4cKAAAAIAA=",
+  "jpg":
+    "/9j/7gAOQWRvYmUAZAAAAAAC/9sAQwADAgICAgIDAgICAwMDAwQGBAQEBAQIBgYFBgkICgoJCAkJCgwPDAoLDgsJCQ0RDQ4PEBAREAoMEhMSEBMPEBAQ/9sAQwEDAwMEAwQIBAQIEAsJCxAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ/8AAFAgAAgACBAERAAIRAQMRAQQRAP/EABUAAQEAAAAAAAAAAAAAAAAAAAgJ/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/EABUBAQEAAAAAAAAAAAAAAAAAAAcJ/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAA4EAQACEQMRBAAAPwA6AxVNVN//2Q==",
+  "heic":
+    "AAAAGGZ0eXBoZWl4AAAAAG1pZjFoZWl4AAABQW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAImlsb2MAAAAAREAAAQABAAAAAAFhAAEAAAAAAAAAOwAAACNpaW5mAAAAAAABAAAAFWluZmUCAAAAAAEAAGh2YzEAAAAADnBpdG0AAAAAAAEAAADBaXBycAAAAKNpcGNvAAAAd2h2Y0MBBAgAAACZuAAAAAAe8AD8/fz8AAAPA2AAAQAXQAEMAf//BAgAAAMAmbgAAAMAAB66AkBhAAEAK0IBAQQIAAADAJm4AAADAAAeoDCBBFKW6kkprm4CGgwIAAADAMgAAAMACEBiAAEAB0QBwXKwIkAAAAAUaXNwZQAAAAAAAABgAAAAQAAAABBwaXhpAAAAAAMMDAwAAAAWaXBtYQAAAAAAAAABAAEDgQIDAAAAQ21kYXQAAAA3KAGvE4DlfHvqes9H/dol9Ssy3vwEzUzkZ0bgXRP5K9DB+ayaV67mgEVCqNFzU/2lXRqhK2B1wA==",
+};
+
+const CRC = Array.from({ length: 256 }, (_, n) => {
+  for (let bit = 0; bit < 8; bit += 1) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+
+function chunk(type, data) {
+  const body = Buffer.concat([Buffer.from(type, "latin1"), Buffer.from(data)]);
+  let crc = 0xffffffff;
+  for (const byte of body) crc = CRC[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  const frame = Buffer.alloc(body.length + 8);
+  frame.writeUInt32BE(data.length, 0);
+  body.copy(frame, 4);
+  frame.writeUInt32BE((crc ^ 0xffffffff) >>> 0, body.length + 4);
+  return frame;
+}
+
+/** A 1x1 palette PNG with every structural chunk, plus optional text chunks. */
+function makePng(path, text = {}) {
+  const words = (...values) => Buffer.concat(values.map((value) => {
+    const word = Buffer.alloc(4);
+    word.writeUInt32BE(value);
+    return word;
+  }));
+  writeFileSync(path, Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", Buffer.concat([words(1, 1), Buffer.from([8, 3, 0, 0, 0])])),
+    chunk("cHRM", words(31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),
+    chunk("sBIT", [8, 8, 8]),
+    chunk("PLTE", [255, 0, 0]),
+    chunk("tRNS", [128]),
+    chunk("bKGD", [0]),
+    chunk("oFFs", Buffer.concat([words(0, 0), Buffer.from([0])])),
+    ...Object.entries(text).map(([key, value]) => chunk("tEXt", Buffer.from(`${key}\0${value}`, "latin1"))),
+    chunk("IDAT", deflateSync(Buffer.from([0, 0]))),
+    chunk("IEND", []),
+  ]));
+}
+
+test("fields that are part of the image format are not metadata", async () => {
+  const folder = scratch();
+  const files = Object.entries(FORMAT_SAMPLES).map(([extension, data]) => {
+    const file = join(folder, `sample.${extension}`);
+    writeFileSync(file, Buffer.from(data, "base64"));
+    return file;
+  });
+  makePng(join(folder, "sample.png"));
+  files.push(join(folder, "sample.png"));
+
+  for (const file of files) {
+    assert.deepEqual(keys(file), [], file);
+    const result = ghostfile("clean", file);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(keys(file.replace(/(\.\w+)$/, "-clean$1")), [], file);
+  }
+});
+
+test("free text under the name of a format field is still metadata", async () => {
+  const folder = scratch();
+  const png = join(folder, "text.png");
+  const names = ["Palette", "Transparency", "BackgroundColor", "ImageWidth", "MajorBrand"];
+  makePng(png, Object.fromEntries(names.map((name) => [name, `Ana ${name}`])));
+  const xmp = join(folder, "xmp.gif");
+  writeFileSync(xmp, Buffer.from(FORMAT_SAMPLES.gif, "base64"));
+  await exiftool(["-overwrite_original", "-XMP-tiff:ImageWidth=999", "-Comment=hola", xmp]);
+
+  const found = Object.fromEntries(read(png).fields.map((field) => [field.key, field.value]));
+  for (const name of names) assert.equal(found[name], `Ana ${name}`);
+  assert.ok(["Comment", "ImageWidth"].every((key) => keys(xmp).includes(key)));
+
+  for (const file of [png, xmp]) {
+    assert.equal(ghostfile("clean", file).status, 0);
+    assert.deepEqual(keys(file.replace(/(\.\w+)$/, "-clean$1")), []);
+  }
+});
+
+test("clean removes the tags exiftool -all= leaves in every TIFF page", async () => {
+  const photo = join(scratch(), "scan.tif");
+  writeFileSync(photo, Buffer.from(FORMAT_SAMPLES.tif, "base64"));
+  await exiftool([
+    "-overwrite_original", "-Make=Canon", "-Artist=Ana", "-Software=scanner", "-HostComputer=anas-pc",
+    "-DocumentName=passport", "-ImageDescription=home", "-XPAuthor=Ana", photo,
+  ]);
+
+  const result = ghostfile("clean", photo);
+
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(keys(photo.replace(".tif", "-clean.tif")), []);
+});
+
+test("--keep removes XMP that shares its name with a format field", async () => {
+  const photo = join(scratch(), "photo.jpg");
+  await makePhoto(photo);
+  await exiftool(["-overwrite_original", "-XMP-tiff:ImageWidth=999", photo]);
+
+  const result = ghostfile("clean", photo, "--keep", "author", "--json");
+
+  assert.equal(result.status, 0, result.stdout);
+  assert.ok(JSON.parse(result.stdout)[0].removedFields.some((field) => field.key === "ImageWidth"));
+  assert.deepEqual(keys(photo.replace(".jpg", "-clean.jpg")), ["Artist"]);
+});
+
+// ffmpeg cannot write telemetry tracks, so relabel the timecode track it can write.
+function makeTrackVideo(path, type) {
+  ffmpeg(
+    "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5", "-t", "1", "-c:v", "mpeg4",
+    "-timecode", "01:02:03:04", path,
+  );
+  const bytes = readFileSync(path).toString("latin1");
+  writeFileSync(path, Buffer.from(bytes.replaceAll("tmcd", type), "latin1"));
+}
+
+test("video: data tracks are reported and removed", { skip: !hasFfmpeg }, () => {
+  for (const type of ["gpmd", "mebx"]) {
+    const video = join(scratch(), "clip.mp4");
+    makeTrackVideo(video, type);
+    const field = read(video).fields.find(({ key }) => key.startsWith("data track"));
+    assert.equal(field?.category, "other");
+    assert.match(field.value, new RegExp(`^${type} `));
+    assert.match(ghostfile("read", video).stdout, new RegExp(`data track \\(stream 1\\): ${type}`));
+
+    // Dropped even when its category was not selected, and said so.
+    const result = ghostfile("clean", video, "--remove", "location", "--json");
+    assert.equal(result.status, 0, result.stdout);
+    assert.ok(JSON.parse(result.stdout)[0].removedFields.some(({ key }) => key === field.key));
+    assert.ok(!keys(video.replace(".mp4", "-clean.mp4")).some((key) => key.startsWith("data track")));
+  }
+});
+
+test("video: a timecode track is shown as its timecode only", { skip: !hasFfmpeg }, () => {
+  const video = join(scratch(), "clip.mp4");
+  makeTrackVideo(video, "tmcd");
+  assert.ok(keys(video).includes("timecode (stream 1)"));
+  assert.ok(!keys(video).some((key) => key.startsWith("data track")));
 });
 
 test("usage errors exit with 2", () => {

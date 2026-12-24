@@ -25,6 +25,34 @@ const isVideoMetadata = (key, value) =>
   !STRUCTURAL_VIDEO.has(key.toLowerCase()) &&
   !(key.toLowerCase() === "creation_time" && String(value).startsWith(rules.epochPlaceholder));
 
+// A listed name is only structural when the image format wrote the field. XMP
+// properties, PNG text chunks and HEIF key/value atoms can use any name and hold
+// any text.
+const PNG_CHUNKS = new Set(["PLTE", "tRNS", "bKGD", "sBIT", "oFFs"]);
+const FREE_TEXT_GROUP = /^(XMP|Keys|ItemList|UserData)/;
+const isFreeText = (group, id) =>
+  FREE_TEXT_GROUP.test(group) ||
+  (group.startsWith("PNG") && typeof id === "string" && !PNG_CHUNKS.has(id));
+
+/** `tag` is "Group:Name" as printed by exiftool -G1; `id` its tag ID (-D). */
+function isStructural(tag, id) {
+  const [group, name] = tag.includes(":") ? tag.split(":") : ["", tag];
+  return STRUCTURAL_IMAGE.has(name) && !isFreeText(group, id);
+}
+
+// Every tag, duplicates included, with the group and ID that say where it is from.
+const DETAILED = ["-a", "-G1", "-D"];
+
+// Timecode tracks are left to their "timecode" tag. Any other data track is an
+// unreadable payload (gpmd, mebx...) that clean always drops.
+const isDataTrack = (stream) => stream.codec_type === "data" && stream.codec_tag_string !== "tmcd";
+export const isDataTrackKey = (key) => /^data track \(stream \d+\)$/.test(key);
+
+function describeDataTrack({ codec_tag_string: tag, codec_name: codec }) {
+  const type = /^[\w ]+$/.test(tag ?? "") ? tag.trim() : codec || "unknown type";
+  return `${type} (not decoded; may record location or sensor readings)`;
+}
+
 async function readImage(path, args = []) {
   const [data = {}] = JSON.parse((await exiftool(["-j", ...args, path])) || "[]");
   return data;
@@ -32,8 +60,13 @@ async function readImage(path, args = []) {
 
 export async function readMetadata(path, kind) {
   if (kind === "image") {
-    const data = await readImage(path);
-    return Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+    const [data, detailed] = await Promise.all([readImage(path), readImage(path, DETAILED)]);
+    const found = Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+    for (const [tag, { id, val } = {}] of Object.entries(detailed)) {
+      const name = tag.split(":").pop();
+      if (STRUCTURAL_IMAGE.has(name) && !isStructural(tag, id)) found[name] = val;
+    }
+    return found;
   }
   const data = await ffprobe(path);
   const found = {};
@@ -41,6 +74,7 @@ export async function readMetadata(path, kind) {
     if (isVideoMetadata(key, value)) found[key] = value;
   }
   for (const stream of data.streams ?? []) {
+    if (isDataTrack(stream)) found[`data track (stream ${stream.index})`] = describeDataTrack(stream);
     for (const [key, value] of Object.entries(stream.tags ?? {})) {
       if (isVideoMetadata(key, value)) found[`${key} (stream ${stream.index})`] = value;
     }
@@ -84,13 +118,32 @@ export function imageDeleteArgs(tags, remove) {
   for (const key of Object.keys(tags)) {
     const [group, name] = key.includes(":") ? key.split(":") : ["", key];
     if (["Composite", "ExifTool", "System"].includes(group) || name === "SourceFile") continue;
-    if (STRUCTURAL_IMAGE.has(name) || !remove.has(classifyKey(key)) || !SAFE_TAG.test(key)) continue;
+    if (isStructural(key, tags[key]?.id) || !remove.has(classifyKey(key)) || !SAFE_TAG.test(key)) continue;
     // Deleting tag by tag would leave GPSVersionID and the refs behind.
     if (group === "GPS") gpsBlock = true;
     else args.push(`-${key}=`);
   }
   if (gpsBlock) args.push("-GPS:all=");
   return args;
+}
+
+// exiftool's -all= cannot drop the IFDs that hold a TIFF's image, so the tags
+// that describe the file rather than its pixels are deleted one by one.
+const TIFF_DESCRIPTIVE = new Set([
+  "Artist", "CameraLabel", "CameraSerialNumber", "Copyright", "DocumentName", "HostComputer",
+  "ImageDescription", "Make", "Model", "ModifyDate", "OriginalRawFileName", "PageName",
+  "Rating", "RatingPercent", "ReelName", "SEMInfo", "Software", "TargetPrinter",
+  "TimeZoneOffset", "UniqueCameraModel", "XPAuthor", "XPComment", "XPKeywords", "XPSubject",
+  "XPTitle",
+]);
+
+function tiffDeleteArgs(tags) {
+  return Object.keys(tags)
+    .filter((key) => {
+      const [group, name] = key.split(":");
+      return /^(IFD|SubIFD)\d*$/.test(group) && TIFF_DESCRIPTIVE.has(name);
+    })
+    .map((key) => `-${key}=`);
 }
 
 async function videoKeptArgs(path, remove, keepSubtitles) {
@@ -124,9 +177,14 @@ async function videoKeptArgs(path, remove, keepSubtitles) {
 export async function cleanFile(source, target, kind, remove) {
   try {
     if (kind === "image") {
-      const args = everything(remove)
-        ? ["-all=", "-tagsfromfile", "@", "-Orientation"]
-        : imageDeleteArgs(await readImage(source, ["-G1"]), remove);
+      let args;
+      if (everything(remove)) {
+        const tiff = [".tif", ".tiff"].includes(extname(source).toLowerCase());
+        const extra = tiff ? tiffDeleteArgs(await readImage(source, DETAILED)) : [];
+        args = ["-all=", ...extra, "-tagsfromfile", "@", "-Orientation"];
+      } else {
+        args = imageDeleteArgs(await readImage(source, DETAILED), remove);
+      }
       await exiftool([...args, "-o", target, source]);
       return;
     }
@@ -148,5 +206,6 @@ export async function cleanFile(source, target, kind, remove) {
 /** Fields that should be gone from a cleaned file but are not. */
 export async function residual(path, kind, remove) {
   const left = Object.keys(await readMetadata(path, kind));
-  return everything(remove) ? left : left.filter((key) => remove.has(classifyKey(key)));
+  if (everything(remove)) return left;
+  return left.filter((key) => isDataTrackKey(key) || remove.has(classifyKey(key)));
 }

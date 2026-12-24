@@ -37,6 +37,16 @@ Categories: `location`, `device`, `dates`, `author`, `software`, `description`,
 
 Exit codes: `0` done, `1` some file failed or kept metadata, `2` nothing was done.
 
+## What `read` shows
+
+Metadata, not the fields a file needs to be decoded or drawn, such as its size,
+palette, transparency or animation settings.
+
+A video can also carry data tracks, such as the GPS telemetry of action cameras
+and phones. `read` lists each one as `data track (stream N)` without decoding
+it, and `clean` always removes them, whatever `--keep` or `--remove` say. A
+timecode track shows up as its `timecode` field.
+
 ## Formats
 
 - **Images:** JPG, PNG, TIFF, WebP, HEIC, HEIF, GIF
