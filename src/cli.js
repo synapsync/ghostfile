@@ -1,9 +1,11 @@
-import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { CATEGORIES, classifyKey, parseCategories } from "./categories.js";
-import { alwaysDropped, cleanFile, kindOf, locationOf, readMetadata, residual } from "./media.js";
+import { alwaysDropped, cleanFile, inspectFile, isOpaque, kindOf, locationOf, readMetadata, residual } from "./media.js";
+import { insideWorktree, stagedFiles, withStagedCopy } from "./staged.js";
 import { MissingTool } from "./tools.js";
 
 const HELP = `ghostfile - see and remove metadata from photos and videos (runs locally)
@@ -11,6 +13,8 @@ const HELP = `ghostfile - see and remove metadata from photos and videos (runs l
 Usage
   ghostfile read  <file|folder>...            Show what each file reveals
   ghostfile clean <file|folder>...            Write cleaned copies (originals untouched)
+  ghostfile check <file|folder>...            Pass/fail: does anything still carry metadata?
+  ghostfile check --staged                    Same, for the photos and videos staged in Git
   ghostfile skill                             Print the instructions for AI agents
 
 Options for clean
@@ -21,6 +25,19 @@ Options for clean
   -n, --dry-run           Show what would be written
   -f, --force             Overwrite existing cleaned copies
 
+Options for check
+  --staged                Check what is about to be committed: the staged bytes of added,
+                          changed and renamed photos and videos (not the files on disk).
+                          Run inside a Git worktree, without paths; names are reported
+                          relative to the repository root.
+  --categories <list>     Count only these categories. By default, use the nearest .ghostfile.json
+                          in the working directory or its ancestors, else all categories.
+                          Policy example: {"categories": ["location", "dates"]}
+                          Attachments, cover art and undecodable XMP always count.
+                          Check keeps metadata values private and downloads no tools.
+                          Check reads metadata without decoding video frames. A video
+                          cut off in a way ffprobe does not report can pass.
+
 Common
   --json                  Machine-readable output, errors included
   -h, --help              This help
@@ -28,16 +45,71 @@ Common
 
 Categories: ${CATEGORIES.join(", ")}
 
-Exit codes: 0 done, 1 some file failed or kept metadata, 2 nothing was done
+Exit codes: 0 done (check: all clean), 1 some file failed or kept metadata
+(check: metadata found or unreadable), 2 nothing was done (usage error; for
+--staged also outside a Git worktree or combined with paths). check --staged
+with nothing eligible staged exits 0 with []
 
 Examples
   ghostfile read vacation.jpg
   ghostfile clean ~/Pictures/trip
   ghostfile clean photo.jpg --keep author,description
   ghostfile clean video.mov --remove location
+  ghostfile check album/ --categories location,dates
+  ghostfile check --staged --json
 `;
 
 class UsageError extends Error {}
+
+const POLICY_FILE = ".ghostfile.json";
+
+/** Categories from the nearest .ghostfile.json above the working directory, or undefined. */
+async function policyCategories() {
+  let dir = process.cwd();
+  for (;;) {
+    const file = join(dir, POLICY_FILE);
+    try {
+      await lstat(file);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw new UsageError(`Cannot read ${file}: ${error.code ?? error.message}`);
+      const parent = dirname(dir);
+      if (parent === dir) return undefined;
+      dir = parent;
+      continue;
+    }
+    const bad = (why) => new UsageError(`Invalid policy ${file}: ${why}`);
+    let text;
+    try {
+      if (!(await stat(file)).isFile()) throw bad("expected a regular file.");
+      // Nonblocking open also avoids hanging if a file is swapped for a FIFO.
+      const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        if (!(await handle.stat()).isFile()) throw bad("expected a regular file.");
+        text = await handle.readFile("utf8");
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (error instanceof UsageError) throw error;
+      throw new UsageError(`Cannot read ${file}: ${error.code ?? error.message}`);
+    }
+    let policy;
+    try {
+      policy = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch {
+      throw bad("not valid JSON.");
+    }
+    if (policy === null || typeof policy !== "object" || Array.isArray(policy)) throw bad("expected an object.");
+    const names = Object.keys(policy);
+    if (names.length !== 1 || names[0] !== "categories") throw bad('the only property must be "categories".');
+    const list = policy.categories;
+    if (!Array.isArray(list) || list.length === 0) throw bad('"categories" must be a nonempty array.');
+    const chosen = list.map((item) => (typeof item === "string" ? item.trim().toLowerCase() : item));
+    const unknown = chosen.filter((item) => !CATEGORIES.includes(item));
+    if (unknown.length > 0) throw bad(`unknown category. Valid: ${CATEGORIES.join(", ")}`);
+    return new Set(chosen);
+  }
+}
 
 async function walk(directory, skip) {
   const files = [];
@@ -122,6 +194,99 @@ async function read(files, json) {
   return failed ? 1 : 0;
 }
 
+/** Explicit paths and folders to check; a bad argument is a usage error, a missing file is not. */
+async function planCheck(inputs) {
+  const items = [];
+  const seen = new Set();
+  const add = (path, error) => {
+    if (seen.has(path)) return;
+    seen.add(path);
+    items.push({ path, error });
+  };
+  const scan = async (directory) => {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      add(directory, `could not read the folder: ${error.code || error.message}`);
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const path = join(directory, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) await scan(path);
+      else if (entry.isFile() && kindOf(path)) add(path);
+    }
+  };
+
+  const found = [];
+  for (const input of inputs) {
+    if (input === "") throw new UsageError("Empty path.");
+    const path = resolve(input);
+    const info = await lstat(path).catch((error) => ({ failure: error }));
+    if (info.failure) {
+      if (!kindOf(path)) throw new UsageError(`Unsupported format or not found: ${input}`);
+      found.push({ path, error: `could not be read: ${info.failure.code || info.failure.message}` });
+    } else if (info.isSymbolicLink()) {
+      throw new UsageError(`Symbolic links are not followed: ${input}`);
+    } else if (info.isDirectory()) {
+      found.push({ path, directory: true });
+    } else if (!kindOf(path)) {
+      throw new UsageError(`Unsupported format: ${input}`);
+    } else {
+      found.push({ path, error: info.isFile() ? undefined : "not a regular file" });
+    }
+  }
+  for (const entry of found) {
+    if (entry.directory) await scan(entry.path);
+    else add(entry.path, entry.error);
+  }
+  if (items.length === 0) throw new UsageError("No supported photos or videos found.");
+  return items;
+}
+
+function checkText(text) {
+  return text.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, (character) => {
+    const escaped = JSON.stringify(character).slice(1, -1);
+    return escaped === character ? `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}` : escaped;
+  });
+}
+
+async function check(items, counted, json) {
+  const results = [];
+  for (const { path, error: planned, staged } of items) {
+    try {
+      if (planned) throw new Error(planned);
+      const metadata = staged
+        ? await withStagedCopy(staged, (copy) => inspectFile(copy, kindOf(path)))
+        : await inspectFile(path, kindOf(path));
+      const fields = Object.keys(metadata)
+        .map((key) => ({ key, category: classifyKey(key) }))
+        .filter(({ key, category }) => counted.has(category) || isOpaque(metadata, key));
+      results.push({ file: path, status: fields.length ? "dirty" : "clean", fields });
+    } catch (error) {
+      results.push({ file: path, status: "error", error: error.message || "the file could not be checked" });
+    }
+  }
+
+  if (json) {
+    console.log(JSON.stringify(results, null, 2));
+  } else {
+    for (const { file, status, fields, error } of results) {
+      const name = checkText(file);
+      if (status === "clean") console.log(`clean  ${name}`);
+      else if (status === "dirty") {
+        const found = CATEGORIES.filter((category) => fields.some((field) => field.category === category));
+        console.log(`dirty  ${name}  (${found.join(", ")})`);
+      } else console.log(`error  ${name}: ${checkText(error)}`);
+    }
+    const count = (status) => results.filter((result) => result.status === status).length;
+    console.log(`\n${results.length} checked: ${count("clean")} clean, ${count("dirty")} dirty, ${count("error")} error`);
+  }
+  return results.every((result) => result.status === "clean") ? 0 : 1;
+}
+
 async function clean(jobs, { remove, dryRun, force, json }) {
   const results = [];
   const taken = new Set();
@@ -169,21 +334,26 @@ async function clean(jobs, { remove, dryRun, force, json }) {
   return results.some((result) => result.error || result.residual?.length) ? 1 : 0;
 }
 
+const OPTIONS = {
+  output: { type: "string", short: "o" },
+  remove: { type: "string", short: "r" },
+  keep: { type: "string", short: "k" },
+  "dry-run": { type: "boolean", short: "n" },
+  force: { type: "boolean", short: "f" },
+  categories: { type: "string" },
+  staged: { type: "boolean" },
+  json: { type: "boolean" },
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+};
+
 export async function main(argv) {
+  let command;
   try {
     const { values, positionals } = parseArgs({
       args: argv,
       allowPositionals: true,
-      options: {
-        output: { type: "string", short: "o" },
-        remove: { type: "string", short: "r" },
-        keep: { type: "string", short: "k" },
-        "dry-run": { type: "boolean", short: "n" },
-        force: { type: "boolean", short: "f" },
-        json: { type: "boolean" },
-        help: { type: "boolean", short: "h" },
-        version: { type: "boolean", short: "v" },
-      },
+      options: OPTIONS,
     });
 
     if (values.version) {
@@ -191,7 +361,8 @@ export async function main(argv) {
       console.log(JSON.parse(manifest).version);
       return 0;
     }
-    const [command, ...inputs] = positionals;
+    command = positionals[0];
+    const inputs = positionals.slice(1);
     if (values.help || !command) {
       console.log(HELP);
       return 0;
@@ -201,8 +372,27 @@ export async function main(argv) {
       process.stdout.write(skill);
       return 0;
     }
-    if (command !== "read" && command !== "clean") throw new UsageError(`Unknown command: ${command}`);
-    if (inputs.length === 0) throw new UsageError(`Give at least one file or folder to ${command}.`);
+    if (command !== "read" && command !== "clean" && command !== "check") throw new UsageError(`Unknown command: ${command}`);
+    if (values.staged && command !== "check") throw new UsageError(`${command} does not accept --staged.`);
+    if (values.staged && inputs.length > 0) throw new UsageError("--staged cannot be combined with file or folder paths.");
+    if (inputs.length === 0 && !values.staged) throw new UsageError(`Give at least one file or folder to ${command}.`);
+    if (command === "check") {
+      const foreign = ["output", "remove", "keep", "dry-run", "force"].filter((name) => values[name] !== undefined);
+      if (foreign.length > 0) {
+        throw new UsageError(`check does not accept --${foreign[0]}.`);
+      }
+      const counted =
+        values.categories !== undefined
+          ? parseCategories(values.categories)
+          : ((await policyCategories()) ?? new Set(CATEGORIES));
+      if (values.staged) {
+        if (!(await insideWorktree())) throw new UsageError("--staged needs a Git worktree.");
+        const items = (await stagedFiles()).map((file) => ({ path: file.name, staged: file }));
+        return await check(items, counted, values.json);
+      }
+      return await check(await planCheck(inputs), counted, values.json);
+    }
+    if (values.categories !== undefined) throw new UsageError(`${command} does not accept --categories.`);
     if (values.remove !== undefined && values.keep !== undefined) {
       throw new UsageError("Use --remove or --keep, not both.");
     }
@@ -219,8 +409,12 @@ export async function main(argv) {
     return await clean(jobs, { remove, dryRun: values["dry-run"], force: values.force, json: values.json });
   } catch (error) {
     // Agents parse stdout, so a --json call always answers with JSON.
-    if (argv.includes("--json")) console.log(JSON.stringify({ error: error.message }));
-    console.error(`ghostfile: ${error.message}`);
+    const options = argv.indexOf("--") === -1 ? argv : argv.slice(0, argv.indexOf("--"));
+    if (options.includes("--json")) console.log(JSON.stringify({ error: error.message }));
+    // When parsing itself failed, look again, leniently, for the command.
+    command ??= parseArgs({ args: argv, options: OPTIONS, strict: false }).positionals[0];
+    const message = command === "check" ? checkText(error.message) : error.message;
+    console.error(`ghostfile: ${message}`);
     return 2;
   }
 }
