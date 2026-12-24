@@ -11,7 +11,7 @@ function git(args, { toFd } = {}) {
     const child = spawn("git", args, {
       stdio: ["ignore", toFd ?? "pipe", "pipe"],
       windowsHide: true,
-      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
     });
     const out = [];
     const err = [];

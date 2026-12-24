@@ -333,24 +333,26 @@ async function clean(jobs, { remove, dryRun, force, json }) {
   return results.some((result) => result.error || result.residual?.length) ? 1 : 0;
 }
 
+const OPTIONS = {
+  output: { type: "string", short: "o" },
+  remove: { type: "string", short: "r" },
+  keep: { type: "string", short: "k" },
+  "dry-run": { type: "boolean", short: "n" },
+  force: { type: "boolean", short: "f" },
+  categories: { type: "string" },
+  staged: { type: "boolean" },
+  json: { type: "boolean" },
+  help: { type: "boolean", short: "h" },
+  version: { type: "boolean", short: "v" },
+};
+
 export async function main(argv) {
   let command;
   try {
     const { values, positionals } = parseArgs({
       args: argv,
       allowPositionals: true,
-      options: {
-        output: { type: "string", short: "o" },
-        remove: { type: "string", short: "r" },
-        keep: { type: "string", short: "k" },
-        "dry-run": { type: "boolean", short: "n" },
-        force: { type: "boolean", short: "f" },
-        categories: { type: "string" },
-        staged: { type: "boolean" },
-        json: { type: "boolean" },
-        help: { type: "boolean", short: "h" },
-        version: { type: "boolean", short: "v" },
-      },
+      options: OPTIONS,
     });
 
     if (values.version) {
@@ -408,7 +410,10 @@ export async function main(argv) {
     // Agents parse stdout, so a --json call always answers with JSON.
     const options = argv.indexOf("--") === -1 ? argv : argv.slice(0, argv.indexOf("--"));
     if (options.includes("--json")) console.log(JSON.stringify({ error: error.message }));
-    console.error(`ghostfile: ${command === "check" ? checkText(error.message) : error.message}`);
+    // When parsing itself failed, look again, leniently, for the command.
+    command ??= parseArgs({ args: argv, options: OPTIONS, strict: false }).positionals[0];
+    const message = command === "check" ? checkText(error.message) : error.message;
+    console.error(`ghostfile: ${message}`);
     return 2;
   }
 }

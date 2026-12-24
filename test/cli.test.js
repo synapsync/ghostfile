@@ -770,6 +770,17 @@ test("check: control characters are escaped in text and preserved in JSON", { sk
   assert.match(invalid.stderr, /bad\\npath\.txt/);
 });
 
+test("check: parse errors escape control characters", () => {
+  const result = ghostfile("check", "--bad\x1b[2J\nclean fake.jpg");
+  assert.equal(result.status, 2);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /--bad\\u001b\[2J\\nclean fake\.jpg/);
+  assert.equal(result.stderr.trimEnd().split(/\r?\n/).length, 1);
+  assert.doesNotMatch(result.stderr, /\x1b/);
+  // Only check escapes: read keeps printing the message as it did.
+  assert.match(ghostfile("read", "--bad\x1b[2J").stderr, /--bad\x1b\[2J/);
+});
+
 test("check: a Samsung Gallery trailer warning does not invalidate a JPEG", async () => {
   const photo = join(scratch(), "samsung.jpg");
   // Empty SEFH directory and a second footer with extra bytes, as handled by Samsung.pm.
@@ -789,24 +800,74 @@ test("check: JPEG without EOI is an error despite readable fields", () => {
   assert.equal(check(photo).out[0].status, "error");
 });
 
-test("check: JPEG with a bad GPS pointer format fails", async () => {
-  const photo = join(scratch(), "bad-gps.jpg");
-  await makePhoto(photo);
-  const image = readFileSync(photo);
+function ifdPointer(image, tag) {
   const tiff = image.indexOf("Exif\0\0") + 6;
-  // ExifTool writes big-endian EXIF by default. Locate IFD0's GPS pointer entry.
+  // ExifTool writes big-endian EXIF by default. Locate the pointer within IFD0.
   assert.equal(image.toString("ascii", tiff, tiff + 2), "MM");
   const ifd = tiff + image.readUInt32BE(tiff + 4);
   const count = image.readUInt16BE(ifd);
   const entries = Array.from({ length: count }, (_, index) => ifd + 2 + 12 * index);
-  const pointer = entries.find((offset) => image.readUInt16BE(offset) === 0x8825);
-  assert.ok(pointer, "GPS pointer");
+  const pointer = entries.find((offset) => image.readUInt16BE(offset) === tag);
+  assert.ok(pointer, "IFD pointer");
   assert.equal(image.readUInt16BE(pointer + 2), 4);
+  return { tiff, pointer };
+}
+
+test("check: JPEG with a bad GPS pointer format fails", async () => {
+  const photo = join(scratch(), "bad-gps.jpg");
+  await makePhoto(photo);
+  const image = readFileSync(photo);
+  const { pointer } = ifdPointer(image, 0x8825);
   image.writeUInt16BE(255, pointer + 2);
   writeFileSync(photo, image);
   const result = check(photo, "--categories", "location");
   assert.equal(result.out[0].error, "the file is damaged or incomplete");
   assert.equal(result.status, 1);
+});
+
+test("check: an unread GPS directory fails in a path or in the index", async () => {
+  const repo = scratch();
+  const photo = join(repo, "gps.jpg");
+  await makePhoto(photo);
+  assert.equal(check(photo, "--categories", "location").out[0].status, "dirty");
+  const image = readFileSync(photo);
+  const { tiff, pointer } = ifdPointer(image, 0x8825);
+  image.writeUInt16BE(0, tiff + image.readUInt32BE(pointer + 8));
+  writeFileSync(photo, image);
+
+  const [validation] = JSON.parse(await exiftool(["-j", "-validate", "-Warning", photo]));
+  assert.match(validation.Warning, /Missing required JPEG GPS tag 0x0000 GPSVersionID/);
+  assert.ok(keys(photo).every((key) => !key.startsWith("GPS")));
+
+  gitIn(repo, "init", "-q");
+  gitIn(repo, "add", "--", "gps.jpg");
+  for (const [args, file] of [[[photo], photo], [["--staged"], "gps.jpg"]]) {
+    const result = spawnSync(process.execPath, [bin, "check", "--json", "--categories", "location", ...args], {
+      cwd: repo, env: gitEnv, encoding: "utf8",
+    });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), [{
+      file, status: "error", error: "the file could not be fully inspected",
+    }]);
+  }
+});
+
+test("check: an unread ExifIFD fails inspection", async () => {
+  const photo = join(scratch(), "exif.jpg");
+  writeFileSync(photo, PIXEL);
+  await exiftool(["-overwrite_original", "-DateTimeOriginal=2026:12:24 10:00:00", photo]);
+  assert.ok(keys(photo).includes("DateTimeOriginal"));
+  const image = readFileSync(photo);
+  const { tiff, pointer } = ifdPointer(image, 0x8769);
+  image.writeUInt16BE(0, tiff + image.readUInt32BE(pointer + 8));
+  writeFileSync(photo, image);
+
+  const [validation] = JSON.parse(await exiftool(["-j", "-validate", "-Warning", photo]));
+  assert.match(validation.Warning, /Missing required JPEG ExifIFD tag/);
+  assert.ok(!keys(photo).includes("DateTimeOriginal"));
+  const result = check(photo, "--categories", "dates");
+  assert.equal(result.status, 1);
+  assert.equal(result.out[0].error, "the file could not be fully inspected");
 });
 
 test("check: WebP with only its RIFF header fails validation", () => {
@@ -882,6 +943,33 @@ for (const substitution of ["tag", "replacement object"]) {
     assert.equal(JSON.parse(result.stdout)[0].status, "dirty");
   });
 }
+
+test("check --staged: a missing promisor blob is never fetched", () => {
+  const repo = scratch();
+  const git = (...args) => gitIn(repo, ...args);
+  git("init", "-q", "--object-format=sha1");
+  writeFileSync(join(repo, "photo.jpg"), PIXEL);
+  const oid = git("hash-object", "photo.jpg");
+  git("update-index", "--add", "--cacheinfo", "100644", oid, "photo.jpg");
+  git("config", "core.repositoryformatversion", "1");
+  git("config", "extensions.partialClone", "origin");
+  git("config", "remote.origin.promisor", "true");
+  git("config", "remote.origin.url", join(repo, "missing-remote.git"));
+
+  const trace = join(repo, "git-trace.log");
+  const env = { ...gitEnv, GIT_TRACE: trace };
+  delete env.GIT_NO_LAZY_FETCH;
+  const result = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], {
+    cwd: repo, env, encoding: "utf8",
+  });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), [{
+    file: "photo.jpg", status: "error", error: "the staged blob could not be read",
+  }]);
+  const log = readFileSync(trace, "utf8");
+  assert.match(log, /built-in: git cat-file blob /);
+  assert.doesNotMatch(log, /\b(?:fetch|upload-pack)\b/);
+});
 
 test("check --staged: intent-to-add leaves nothing to inspect", () => {
   const repo = scratch();
@@ -1001,7 +1089,7 @@ test("check: an unknown normal ExifTool warning fails even after a harmless warn
   const secret = "PRIVATE-caption-7b51";
   const { cwd, env, nodeArgs } = fakeReader("exiftool", `
     const data = { MIMEType: "image/jpeg", Warning: "Trailer likely corrupted by Samsung Gallery" };
-    if (process.argv.slice(0, process.argv.indexOf("-execute")).includes("-G4")) data["Copy1:Warning"] = "[minor] Unexpected reader diagnostic ${secret}";
+    if (process.argv.slice(0, process.argv.indexOf("-execute")).includes("-G4:1")) data["Copy1:ExifTool:Warning"] = "[minor] Unexpected reader diagnostic ${secret}";
     console.log(JSON.stringify([data]));
     console.log("ghostfile-validation 0");
     console.log(JSON.stringify([{ ":Validate": "OK" }]));

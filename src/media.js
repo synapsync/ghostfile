@@ -308,6 +308,13 @@ const IMAGE_DAMAGE = [
   /^(?:Invalid (?:atom|extended) size|Truncated atom header|Truncated '[^']+' data)\b/i,
 ];
 
+// EXIF directories that can hold personal data: how validation names them, and
+// the family 1 keys that show the normal read got something out of them.
+const IMAGE_DIRECTORIES = [
+  { named: /\bGPS\w*\b/i, field: /(?:^|:)GPS[^:]*$/ },
+  { named: /\bExifIFD\b/, field: /(?:^|:)ExifIFD:/ },
+];
+
 const matches = (patterns, message) => patterns.some((pattern) => pattern.test(message));
 
 const imageNote = (note) => String(note).trim()
@@ -374,9 +381,9 @@ export async function inspectFile(path, kind) {
   if (kind === "image") {
     // Validation can discover additional tags. Keep the normal read and the
     // validation separate, sharing a process. Family 4 preserves duplicate warnings
-    // while the primary (unprefixed or colon-prefixed) fields still match read.
+    // and identifies duplicate fields. Family 1 identifies the directory of each field.
     const { stdout, stderr, code } = await exiftoolCapture([
-      "-j", "-a", "-G4", "-echo3", "ghostfile-validation ${status}",
+      "-j", "-a", "-G4:1", "-echo3", "ghostfile-validation ${status}",
       "-echo4", "ghostfile-validation", "-execute",
       "-j", "-a", "-G4", "-validate", "-Warning", "-Error",
       "-common_args", "-charset", "filename=utf8", path,
@@ -405,9 +412,16 @@ export async function inspectFile(path, kind) {
     if (readWarnings.some((message) => !matches(IMAGE_HARMLESS, message))) throw new Error(INCOMPLETE);
     // Some ExifTool versions use exit 1 for validation warnings.
     if (code !== 0 && !(code === 1 && validationWarnings.length)) throw new Error(unreadable);
-    if (!/^image\//.test(String(data[":MIMEType"] ?? data.MIMEType))) throw new Error("not a valid image");
+    // A validation-only warning can be about the format of metadata we did read.
+    // A directory it names without any field of its own may have been skipped.
+    const keys = Object.keys(data);
+    const skipped = ({ named, field }) => validationWarnings.some((message) => named.test(message)) &&
+      !keys.some((key) => field.test(key));
+    if (IMAGE_DIRECTORIES.some(skipped)) throw new Error(INCOMPLETE);
+    if (!/^image\//.test(String(data["File:MIMEType"] ?? data.MIMEType))) throw new Error("not a valid image");
     return Object.fromEntries(Object.entries(data)
-      .map(([key, value]) => [key.replace(/^:/, ""), value])
+      .filter(([key]) => !/^Copy\d+:/.test(key))
+      .map(([key, value]) => [key.replace(/^[^:]*:/, ""), value])
       .filter(([key]) => !key.includes(":") && key !== "Warning" && !STRUCTURAL_IMAGE.has(key)));
   }
 
