@@ -27,9 +27,33 @@ function bundledExiftool() {
   }
 }
 
-async function call(command, args, hint) {
+/**
+ * Windows hands a program its arguments in the ANSI code page, which garbles
+ * other characters. exiftool reads them intact as UTF-8 from stdin.
+ */
+export function exiftoolInvocation(args, platform = process.platform) {
+  if (platform !== "win32" || args.every((arg) => /^[\x20-\x7e]*$/.test(arg))) return { args };
+  // -common_args is not applied from an argument file: repeat them per command.
+  const at = args.indexOf("-common_args");
+  const common = at < 0 ? [] : args.slice(at + 1);
+  const commands = (at < 0 ? args : args.slice(0, at)).flatMap((arg) => (arg === "-execute" ? [...common, arg] : [arg]));
+  // In an argument file, leading blanks are dropped and "#" starts a comment.
+  const lines = [...commands, ...common].map((arg) => (/^[#\s]/.test(arg) ? `./${arg}` : arg));
+  return { args: ["-@", "-"], input: `${lines.join("\n")}\n` };
+}
+
+function execute(command, args, input) {
+  const running = run(command, args, { maxBuffer: 64 * 1024 * 1024, timeout: 300_000 });
+  if (input) {
+    running.child.stdin.on("error", () => {}); // a reader that exited reports itself
+    running.child.stdin.end(input);
+  }
+  return running;
+}
+
+async function call(command, args, hint, input) {
   try {
-    const { stdout } = await run(command, args, { maxBuffer: 64 * 1024 * 1024, timeout: 300_000 });
+    const { stdout } = await execute(command, args, input);
     return stdout;
   } catch (error) {
     if (error.code === "ENOENT") throw new MissingTool(hint);
@@ -37,12 +61,15 @@ async function call(command, args, hint) {
   }
 }
 
-export const exiftool = (args) =>
-  call(
+export const exiftool = (args) => {
+  const invocation = exiftoolInvocation(["-charset", "filename=utf8", ...args]);
+  return call(
     bundledExiftool(),
-    ["-charset", "filename=utf8", ...args],
+    invocation.args,
     "exiftool could not run. On Linux and macOS it needs Perl installed.",
+    invocation.input,
   );
+};
 
 // Only local files and only the containers behind the supported extensions, so
 // a playlist-style input cannot make ffmpeg read other files or fetch URLs.
@@ -65,9 +92,9 @@ export const ffmpeg = async (input, args) =>
   );
 
 /** Run a reader and keep stdout, stderr and the exit status, whatever they are. */
-async function capture(command, args, hint) {
+async function capture(command, args, hint, input) {
   try {
-    const { stdout, stderr } = await run(command, args, { maxBuffer: 64 * 1024 * 1024, timeout: 300_000 });
+    const { stdout, stderr } = await execute(command, args, input);
     return { stdout, stderr, code: 0 };
   } catch (error) {
     if (error.code === "ENOENT") throw new MissingTool(hint);
@@ -78,12 +105,15 @@ async function capture(command, args, hint) {
   }
 }
 
-export const exiftoolCapture = (args) =>
-  capture(
+export const exiftoolCapture = (args) => {
+  const invocation = exiftoolInvocation(args);
+  return capture(
     bundledExiftool(),
-    args,
+    invocation.args,
     "exiftool could not run. On Linux and macOS it needs Perl installed.",
+    invocation.input,
   );
+};
 
 /** Like ffprobe, but never downloads and reports warnings as well. */
 export const ffprobeCapture = async (path) => {

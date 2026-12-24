@@ -11,8 +11,8 @@ import { deflateSync } from "node:zlib";
 import { nextVersion } from "../scripts/next-version.js";
 import { classifyKey, parseCategories } from "../src/categories.js";
 import { verified } from "../src/ffmpeg-binaries.js";
-import { imageDeleteArgs } from "../src/media.js";
-import { exiftool } from "../src/tools.js";
+import { imageDeleteArgs, probeFailure } from "../src/media.js";
+import { exiftool, exiftoolInvocation } from "../src/tools.js";
 
 const bin = fileURLToPath(new URL("../bin/ghostfile.js", import.meta.url));
 const ghostfile = (...args) => spawnSync(process.execPath, [bin, ...args], { encoding: "utf8" });
@@ -457,6 +457,19 @@ test("check: dirty, clean and categories", async () => {
   assert.ok(!existsSync(join(dir, "my photo ñ-clean-clean.jpg")));
 });
 
+test("exiftool gets non-ASCII arguments through stdin on Windows only", () => {
+  const args = ["-charset", "filename=utf8", "#ñ.jpg", "C:\\a b\\ñ.jpg"];
+  assert.deepEqual(exiftoolInvocation(args, "linux"), { args });
+  assert.deepEqual(exiftoolInvocation(["-j", "a.jpg"], "win32"), { args: ["-j", "a.jpg"] });
+  assert.equal(
+    exiftoolInvocation(["-a", "-execute", "-b", "-common_args", "ñ.jpg"], "win32").input,
+    "-a\nñ.jpg\n-execute\n-b\nñ.jpg\n",
+  );
+  assert.deepEqual(exiftoolInvocation(args, "win32"), {
+    args: ["-@", "-"], input: "-charset\nfilename=utf8\n./#ñ.jpg\nC:\\a b\\ñ.jpg\n",
+  });
+});
+
 test("check: usage errors and file errors", async () => {
   const dir = scratch();
   const photo = join(dir, "a.jpg");
@@ -667,7 +680,9 @@ test("check --staged: reads the index, not the disk", async () => {
   assert.deepEqual(run(repo).out, [], "empty new repository");
   assert.equal(run(repo).status, 0);
 
-  const dirty = join(repo, "sub dir", "-we\tird\nñ.jpg");
+  // Windows cannot put a tab or a newline in a file name.
+  const name = process.platform === "win32" ? "-weird ñ.jpg" : "-we\tird\nñ.jpg";
+  const dirty = join(repo, "sub dir", name);
   await makePhoto(dirty);
   const cleanPhoto = join(repo, "clean.jpg");
   writeFileSync(cleanPhoto, PIXEL);
@@ -683,7 +698,7 @@ test("check --staged: reads the index, not the disk", async () => {
   assert.equal(result.status, 1);
   assert.deepEqual(result.out.map((r) => [r.file, r.status]), [
     ["clean.jpg", "clean"],
-    ["sub dir/-we\tird\nñ.jpg", "dirty"],
+    [`sub dir/${name}`, "dirty"],
   ]);
   assert.equal(run(repo, "--categories", "dates").status, 0);
   assert.equal(sh("status", "--porcelain=v1", "-z"), before, "index and tree untouched");
@@ -691,7 +706,7 @@ test("check --staged: reads the index, not the disk", async () => {
   // Missing on disk, renamed, deleted.
   sh("commit", "-qm", "one");
   sh("mv", "clean.jpg", "moved.jpg");
-  sh("rm", "-qf", "--", "sub dir/-we\tird\nñ.jpg");
+  sh("rm", "-qf", "--", `sub dir/${name}`);
   rmSync(join(repo, "moved.jpg"));
   const after = run(repo);
   assert.deepEqual(after.out.map((r) => [r.file, r.status]), [["moved.jpg", "clean"]]);
@@ -1156,7 +1171,7 @@ test("check: real MP4, MOV and Matroska truncations fail even when ffprobe exits
   }
 });
 
-for (const [diagnostic, status, codecType = "data", tag = "tmcd", error] of [
+const PROBE_CASES = [
   // Isolate the partial-file diagnostic from other warnings a real probe emits.
   ["[mov,mp4 @ 0x123] stream 0, offset 0x100: partial file", "error"],
   ["[mov @ 0x123] [info] invalid dates are displayed as text", "clean"],
@@ -1178,7 +1193,38 @@ for (const [diagnostic, status, codecType = "data", tag = "tmcd", error] of [
   ["[matroska @ 0x123] [warning] File ended prematurely", "error"],
   ["[matroska @ 0x123] [warning] Error reading header", "error"],
   ["[mov @ 0x123] [fatal] moov atom not found", "error"],
-]) {
+  // As ffmpeg prints them on Windows: bare hex addresses and CRLF.
+  ["[mov,mp4,m4a,3gp,3g2,mj2 @ 000001F2A3B4C5D0] [warning] stream 0, timescale not set\r\n", "clean"],
+  ["[mov @ 000001f2a3b4c5d0] [warning] Could not find codec parameters for stream 1 (Audio: none): unknown codec\r\nConsider increasing the value for the 'analyzeduration' (0) and 'probesize' (5000000) options\r\n", "clean", "audio", "zzzz"],
+  ["[mov @ 000001f2a3b4c5d0] [warning] UDTA parsing failed retrying raw\r\n", "error", "video", "abcd", "the file is damaged or incomplete"],
+  ["[flv @ 000001f2a3b4c5d0] [error] Read FLV header error, input file is not a standard flv format\r\n", "error", "video", "abcd", "the file is damaged or incomplete"],
+];
+
+const windowsStyle = (diagnostic) => diagnostic.replaceAll("@ 0x123]", "@ 000001F2A3B40123]").replace(/\r?\n/g, "\r\n");
+
+test("check: every probe diagnostic is read the same on every platform", () => {
+  for (const [diagnostic, status, codecType = "data", tag = "tmcd", error] of PROBE_CASES) {
+    const data = { streams: [{ index: 1, codec_type: codecType, codec_tag_string: tag }] };
+    for (const stderr of [diagnostic, windowsStyle(diagnostic)]) {
+      const failure = probeFailure(stderr, data);
+      assert.equal(failure ? "error" : "clean", status, JSON.stringify(stderr));
+      if (error) assert.equal(failure, error, JSON.stringify(stderr));
+    }
+  }
+});
+
+test("check: a JPEG end marker warning is excused only for cover art", () => {
+  const stderr = "[mjpeg @ 0x123] [warning] EOI missing, emulating\r\n";
+  const video = { index: 0, codec_type: "video", codec_name: "mpeg4" };
+  const jpeg = { index: 1, codec_type: "video", codec_name: "mjpeg" };
+  const cover = { ...jpeg, disposition: { attached_pic: 1 } };
+  assert.equal(probeFailure(stderr, { streams: [video, cover] }), undefined);
+  for (const streams of [[video], [video, jpeg], [cover, { ...jpeg, index: 2 }]]) {
+    assert.equal(probeFailure(stderr, { streams }), "the file could not be fully inspected");
+  }
+});
+
+for (const [diagnostic, status, codecType = "data", tag = "tmcd", error] of PROBE_CASES) {
   test(`check: ${codecType}/${tag} with ${JSON.stringify(diagnostic)} is ${status}`, { skip: process.platform === "win32" }, () => {
     const { cwd, env } = fakeReader("ffprobe", `
       if (!process.argv.includes("-version")) {

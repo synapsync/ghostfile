@@ -380,9 +380,15 @@ const VIDEO_DAMAGE = [
   /^(?:Read FLV header error,|UDTA parsing failed retrying raw$)/,
 ];
 
+const onlyCoverJpegs = (streams) => {
+  const jpegs = streams.filter((stream) => stream.codec_name === "mjpeg");
+  return jpegs.length > 0 && jpegs.every(isAttachment);
+};
+
 function videoProblem(line, streams, chapters) {
   if (!line.trim()) return;
-  const [, level, message] = /^(?:\[[^\]]+ @ 0x[\da-f]+\]\s*)?(?:\[(\w+)\]\s*)?([\s\S]*)$/i.exec(line.trim());
+  // The context's address is "0x..." on Linux and macOS, bare hex on Windows.
+  const [, level, message] = /^(?:\[[^\]]+ @ (?:0x)?[\da-f]+\]\s*)?(?:\[(\w+)\]\s*)?([\s\S]*)$/i.exec(line.trim());
   if (/^(?:info|verbose|debug|trace)$/.test(level)) return;
   if (matches(VIDEO_DAMAGE, message)) return DAMAGED;
   if (level && level !== "warning") return INCOMPLETE;
@@ -393,6 +399,9 @@ function videoProblem(line, streams, chapters) {
   const timecode = TIMECODE_CODEC_PARAMETERS.exec(message);
   const index = (unsupported ?? media ?? timecode)?.[1];
   const stream = streams.find((stream) => stream.index === Number(index));
+  // Older ffmpeg says this while decoding the picture of a cover, which is never
+  // inspected: the cover is counted as a field. Other JPEG video is not excused.
+  if (message === "EOI missing, emulating" && onlyCoverJpegs(streams)) return;
   // A chapter title track has no codec; its titles are listed as chapters.
   if (unsupported && chapters && stream?.codec_tag_string === "text") return;
   if (stream && ((unsupported || media) && MEDIA_STREAM_TYPES.has(stream.codec_type) ||
@@ -403,6 +412,19 @@ function videoProblem(line, streams, chapters) {
 const DATA_TRACK = "the file contains a data track that cannot be inspected; ghostfile clean removes it";
 const DAMAGED = "the file is damaged or incomplete";
 const INCOMPLETE = "the file could not be fully inspected";
+
+/** Why ffprobe's output rules out a full inspection, if it does. */
+export function probeFailure(stderr, data) {
+  const streams = data?.streams ?? [];
+  // ffprobe prints this suggestion on the next line without a log prefix.
+  const diagnostics = stderr.split(/\r?\n(?!Consider increasing the value for the 'analyzeduration' )/);
+  const chapters = Boolean(data?.chapters?.length);
+  const problems = diagnostics.map((line) => videoProblem(line, streams, chapters));
+  if (problems.includes(DAMAGED)) return DAMAGED;
+  // Without chapters no data track can be a chapter track.
+  if (!chapters && streams.some(isDataTrack)) return DATA_TRACK;
+  if (problems.includes(INCOMPLETE)) return INCOMPLETE;
+}
 
 /**
  * Count the metadata of a file without writing anything or downloading tools.
@@ -472,15 +494,9 @@ export async function inspectFile(path, kind) {
   } catch {
     throw new Error(unreadable);
   }
+  const failure = probeFailure(stderr, data);
+  if (failure) throw new Error(failure);
   const streams = data?.streams ?? [];
-  // ffprobe prints this suggestion on the next line without a log prefix.
-  const diagnostics = stderr.split(/\r?\n(?!Consider increasing the value for the 'analyzeduration' )/);
-  const chapters = Boolean(data?.chapters?.length);
-  const problems = diagnostics.map((line) => videoProblem(line, streams, chapters));
-  if (problems.includes(DAMAGED)) throw new Error(DAMAGED);
-  // Without chapters no data track can be a chapter track.
-  if (!chapters && streams.some(isDataTrack)) throw new Error(DATA_TRACK);
-  if (problems.includes(INCOMPLETE)) throw new Error(INCOMPLETE);
   if (!data?.format || streams.length === 0) throw new Error("no readable streams found");
   const found = videoMetadata(data, await inspectVideoTags(path));
   if (Object.keys(found).some(isDataTrackKey)) throw new Error(DATA_TRACK);

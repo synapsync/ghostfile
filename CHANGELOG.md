@@ -17,6 +17,7 @@ Releases after 0.1.1 are listed in
   in Git, counting the same fields `read` shows
 - `read` no longer lists ExifTool's own warnings as image fields
 - `clean` removes the camera, author and software tags that stayed in TIFF files
+- On Windows, names and values with non-ASCII characters reach ExifTool intact
 
 ## 0.1.1
 
