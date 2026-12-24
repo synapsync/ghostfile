@@ -51,6 +51,7 @@ with `/`. Categories come from `--categories`, else from the nearest `.ghostfile
 to check it exits `0` with `[]` under `--json`; `2` outside a worktree or combined with paths.
 It never touches the index or working tree and leaves no temporary copies.
 Reader warnings fail the check unless known to leave metadata inspection complete, and validation-only image warnings fail only when they indicate structural damage.
+Video data tracks other than timecode fail `check` regardless of category filters. `ghostfile clean` removes them.
 
 Video checks read metadata without decoding frames. A video cut off in a way
 ffprobe does not report can pass.

@@ -320,12 +320,12 @@ function imageWarnings(data, stderr) {
   ].map(imageNote);
 }
 
-const TIMECODE_CODEC_NOTES = [
-  // Match the stream index, then verify the actual timecode track. FLV can
-  // report the same warning for a data stream built from damaged metadata.
-  /^Unsupported codec with id \d+ for input stream (\d+)$/,
-  /^Could not find codec parameters for stream (\d+) \(Data: [^()]*\)(?:: (?:unknown codec|unspecified size))?$/,
-];
+const UNSUPPORTED_CODEC = /^Unsupported codec with id \d+ for input stream (\d+)$/;
+const MEDIA_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \((?:Audio|Video|Subtitle): [^\r\n]+\)(?:: [^\r\n]+)?(?:\r?\nConsider increasing the value for the 'analyzeduration' \(\d+\) and 'probesize' \(\d+\) options)?$/;
+const TIMECODE_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \(Data: [^()]*\)(?:: (?:unknown codec|unspecified size))?$/;
+
+const MEDIA_STREAM_TYPES = new Set(["audio", "video", "subtitle"]);
+const isTimecode = (stream) => stream.codec_type === "data" && stream.codec_tag_string === "tmcd";
 
 const VIDEO_HARMLESS = [
   // These warnings concern presentation or estimates, after container parsing.
@@ -350,9 +350,14 @@ function videoProblem(line, streams) {
   if (matches(VIDEO_DAMAGE, message)) return DAMAGED;
   if (level && level !== "warning") return INCOMPLETE;
   if (matches(VIDEO_HARMLESS, message)) return;
-  const streamIndex = TIMECODE_CODEC_NOTES.map((pattern) => pattern.exec(message)?.[1]).find(Boolean);
-  if (streamIndex !== undefined && streams.some((stream) =>
-    stream.index === Number(streamIndex) && stream.codec_type === "data" && stream.codec_tag_string === "tmcd")) return;
+  // Codec availability for these streams does not affect container tags.
+  const unsupported = UNSUPPORTED_CODEC.exec(message);
+  const media = MEDIA_CODEC_PARAMETERS.exec(message);
+  const timecode = TIMECODE_CODEC_PARAMETERS.exec(message);
+  const index = (unsupported ?? media ?? timecode)?.[1];
+  const stream = streams.find((stream) => stream.index === Number(index));
+  if (stream && ((unsupported || media) && MEDIA_STREAM_TYPES.has(stream.codec_type) ||
+    (unsupported || timecode) && isTimecode(stream))) return;
   return INCOMPLETE;
 }
 
@@ -414,9 +419,15 @@ export async function inspectFile(path, kind) {
   } catch {
     throw new Error(unreadable);
   }
-  const problems = stderr.split("\n").map((line) => videoProblem(line, data?.streams ?? []));
+  const streams = data?.streams ?? [];
+  // ffprobe prints this suggestion on the next line without a log prefix.
+  const diagnostics = stderr.split(/\r?\n(?!Consider increasing the value for the 'analyzeduration' )/);
+  const problems = diagnostics.map((line) => videoProblem(line, streams));
   if (problems.includes(DAMAGED)) throw new Error(DAMAGED);
+  if (streams.some((stream) => stream.codec_type === "data" && !isTimecode(stream))) {
+    throw new Error("the file contains a data track that cannot be inspected; ghostfile clean removes it");
+  }
   if (problems.includes(INCOMPLETE)) throw new Error(INCOMPLETE);
-  if (!data?.format || (data.streams ?? []).length === 0) throw new Error("no readable streams found");
+  if (!data?.format || streams.length === 0) throw new Error("no readable streams found");
   return videoMetadata(data, {});
 }

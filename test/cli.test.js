@@ -534,6 +534,44 @@ test("check: MOV with a timecode track is readable", { skip: !hasFfmpeg }, () =>
   assert.equal(result.status, 0);
 });
 
+test("check: opaque video data tracks must be cleaned", { skip: !hasFfmpeg }, () => {
+  const dir = scratch();
+  const blob = join(dir, "telemetry.bin");
+  const video = join(dir, "telemetry.mov");
+  writeFileSync(blob, "synthetic telemetry");
+  ffmpeg("-f", "lavfi", "-i", "color=s=32x32:r=5:d=1", "-f", "data", "-i", blob,
+    "-map", "0:v", "-map", "1:0", "-c:v", "mpeg4", "-c:d", "copy", "-tag:d", "gpmd", video);
+
+  const result = check(video, "--categories", "dates");
+  assert.equal(result.status, 1);
+  assert.equal(result.out[0].status, "error");
+  assert.equal(result.out[0].error, "the file contains a data track that cannot be inspected; ghostfile clean removes it");
+  assert.equal(ghostfile("clean", video).status, 0);
+
+  const cleaned = join(dir, "telemetry-clean.mov");
+  const streams = execFileSync("ffprobe", [
+    "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", cleaned,
+  ], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(streams).streams.map((stream) => stream.codec_type), ["video"]);
+  assert.equal(check(cleaned).status, 0);
+});
+
+test("check: unknown audio codec still allows inspection of MOV tags", { skip: !hasFfmpeg }, () => {
+  const video = join(scratch(), "unknown-audio.mov");
+  ffmpeg("-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1", "-c:a", "pcm_s16le",
+    "-metadata", "title=fixture", video);
+  const bytes = readFileSync(video);
+  const tag = bytes.indexOf("sowt");
+  assert.ok(tag >= 0);
+  bytes.write("zzzz", tag);
+  writeFileSync(video, bytes);
+
+  const filtered = check(video, "--categories", "location");
+  assert.equal(filtered.out[0].status, "clean");
+  assert.equal(filtered.status, 0);
+  assert.equal(check(video).out[0].status, "dirty");
+});
+
 test("check: FLV with a corrupt first PreviousTagSize fails", { skip: !hasFfmpeg }, () => {
   const video = join(scratch(), "header.flv");
   ffmpeg("-f", "lavfi", "-i", "testsrc2=size=32x32:rate=5", "-t", "1", "-c:v", "flv", video);
@@ -556,7 +594,7 @@ test("check: FLV with a damaged onMetaData header is not a timecode stream", { s
   bytes.fill(0, offset, offset + "onMetaData".length);
   writeFileSync(video, bytes);
   const result = check(video, "--categories", "location");
-  assert.equal(result.out[0].error, "the file could not be fully inspected");
+  assert.equal(result.out[0].error, "the file contains a data track that cannot be inspected; ghostfile clean removes it");
   assert.equal(result.status, 1);
 });
 
@@ -1030,13 +1068,21 @@ test("check: real MP4, MOV and Matroska truncations fail even when ffprobe exits
   }
 });
 
-for (const [diagnostic, status] of [
+for (const [diagnostic, status, codecType = "data", tag = "tmcd", error] of [
   // Isolate the partial-file diagnostic from other warnings a real probe emits.
   ["[mov,mp4 @ 0x123] stream 0, offset 0x100: partial file", "error"],
   ["[mov @ 0x123] [info] invalid dates are displayed as text", "clean"],
   ["[mov @ 0x123] [warning] deprecated pixel format used", "clean"],
   ["[mov @ 0x123] [warning] Unsupported codec with id 0 for input stream 1", "clean"],
   ["[mov @ 0x123] [warning] Could not find codec parameters for stream 1 (Data: none)", "clean"],
+  ["[warning] Unsupported codec with id 86125 for input stream 1", "clean", "audio", "apac"],
+  ["[warning] Could not find codec parameters for stream 1 (Video: none (abcd / 0x64636261)): unspecified size", "clean", "video", "abcd"],
+  ["[warning] Unsupported codec with id 0 for input stream 1", "clean", "subtitle", "text"],
+  ["[warning] Unsupported codec with id 0 for input stream 2", "error", "audio", "apac", "the file could not be fully inspected"],
+  ["[warning] Unsupported codec with id 0 for input stream 1", "error", "unknown", "abcd", "the file could not be fully inspected"],
+  ["[warning] Unsupported codec with id 86125 for input stream 1\n[warning] Packet corrupt", "error", "audio", "apac", "the file is damaged or incomplete"],
+  ["", "error", "data", "abcd", "the file contains a data track that cannot be inspected; ghostfile clean removes it"],
+  ["[warning] Packet corrupt", "error", "data", "abcd", "the file is damaged or incomplete"],
   ["[mov @ 0x123] [warning] Estimating duration from bitrate, this may be inaccurate", "clean"],
   ["[mov @ 0x123] [warning] not enough frames to estimate rate; consider increasing probesize", "clean"],
   ["[mov @ 0x123] [warning] Unrecognized metadata reader diagnostic", "error"],
@@ -1045,10 +1091,12 @@ for (const [diagnostic, status] of [
   ["[matroska @ 0x123] [warning] Error reading header", "error"],
   ["[mov @ 0x123] [fatal] moov atom not found", "error"],
 ]) {
-  test(`check: video diagnostic ${diagnostic} is ${status}`, { skip: process.platform === "win32" }, () => {
+  test(`check: ${codecType}/${tag} with ${JSON.stringify(diagnostic)} is ${status}`, { skip: process.platform === "win32" }, () => {
     const { cwd, env } = fakeReader("ffprobe", `
       if (!process.argv.includes("-version")) {
-        console.log(JSON.stringify({ format: {}, streams: [{ index: 1, codec_type: "data", codec_tag_string: "tmcd" }] }));
+        console.log(JSON.stringify({ format: {}, streams: ${JSON.stringify([
+          { index: 1, codec_type: codecType, codec_tag_string: tag },
+        ])} }));
         console.error(${JSON.stringify(diagnostic)});
       }
     `);
@@ -1056,6 +1104,7 @@ for (const [diagnostic, status] of [
     const result = spawnSync(process.execPath, [bin, "check", "clip.mp4", "--json"], { cwd, env, encoding: "utf8" });
     assert.equal(JSON.parse(result.stdout)[0].status, status);
     assert.equal(result.status, status === "error" ? 1 : 0);
+    if (error) assert.equal(JSON.parse(result.stdout)[0].error, error);
   });
 }
 
