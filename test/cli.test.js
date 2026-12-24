@@ -35,14 +35,8 @@ async function makePhoto(path) {
 
 const scratch = () => mkdtempSync(join(tmpdir(), "ghostfile-test-"));
 
-test("rules.json is the same as the Python core's (npm run sync-rules)", () => {
-  const core = new URL("../../core/src/metadata_remover/rules.json", import.meta.url);
-  const copy = new URL("../src/rules.json", import.meta.url);
-  assert.equal(readFileSync(copy, "utf8"), readFileSync(core, "utf8"));
-});
-
-test("classification matches the Python core", () => {
-  const cases = new URL("../../core/tests/category_cases.json", import.meta.url);
+test("every known key lands in its category", () => {
+  const cases = new URL("./category_cases.json", import.meta.url);
   for (const [key, expected] of JSON.parse(readFileSync(cases, "utf8"))) {
     assert.equal(classifyKey(key), expected, key);
   }

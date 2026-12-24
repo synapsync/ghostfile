@@ -15,8 +15,7 @@
     "node": ">=18.11"
   },
   "scripts": {
-    "test": "node --test",
-    "sync-rules": "cp ../core/src/metadata_remover/rules.json src/rules.json"
+    "test": "node --test"
   },
   "keywords": [
     "metadata",
@@ -30,11 +29,13 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/joisephdev/assets-metadata-remover.git",
-    "directory": "packages/cli"
+    "url": "git+https://github.com/synapsync/ghostfile.git"
   },
   "optionalDependencies": {
     "exiftool-vendored.exe": "^13.0.0",
     "exiftool-vendored.pl": "^13.0.0"
-  }
+  },
+  "author": "SynapSync",
+  "homepage": "https://github.com/synapsync/ghostfile#readme",
+  "bugs": "https://github.com/synapsync/ghostfile/issues"
 }

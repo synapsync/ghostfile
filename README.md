@@ -1,16 +1,47 @@
 # ghostfile
 
-See and remove the metadata hidden in your photos and videos. Runs locally:
-nothing is uploaded, originals are never modified.
+[![npm](https://img.shields.io/npm/v/ghostfile)](https://www.npmjs.com/package/ghostfile)
+[![CI](https://github.com/synapsync/ghostfile/actions/workflows/release.yml/badge.svg)](https://github.com/synapsync/ghostfile/actions/workflows/release.yml)
+[![license](https://img.shields.io/npm/l/ghostfile)](LICENSE)
+
+See and remove the metadata hidden in your photos and videos: GPS location,
+camera, dates, author, software and comments. It runs on your machine: nothing
+is uploaded and originals are never modified.
 
 ```sh
 npx ghostfile read vacation.jpg
 npx ghostfile clean ~/Pictures/trip
 npx ghostfile clean photo.jpg --keep author,description
+npx ghostfile clean video.mov --remove location
 ```
 
-`npx ghostfile --help` lists every option. Images work out of the box (Linux and
-macOS need Perl, which they normally ship).
+Prefer a browser? Try [ghostfile.synapsynclabs.com](https://ghostfile.synapsynclabs.com).
+
+## Options
+
+| | |
+|---|---|
+| `-o, --output <folder>` | Where to write. Default: `photo-clean.jpg`, or `<folder>_clean/` |
+| `-r, --remove <list>` | Remove only these categories |
+| `-k, --keep <list>` | Remove everything except these categories |
+| `-n, --dry-run` | Show what would be written |
+| `-f, --force` | Overwrite existing cleaned copies |
+| `--json` | Machine-readable output, errors included |
+
+Categories: `location`, `device`, `dates`, `author`, `software`, `description`,
+`thumbnail`, `other`.
+
+Exit codes: `0` done, `1` some file failed or kept metadata, `2` nothing was done.
+
+## Formats
+
+- **Images:** JPG, PNG, TIFF, WebP, HEIC, HEIF, GIF
+- **Videos:** MP4, MOV, MKV, AVI, M4V, WebM, WMV, FLV, 3GP
+
+## Requirements
+
+Node 18.11 or newer. Images work out of the box (Linux and macOS need Perl,
+which they normally ship).
 
 Videos use the `ffmpeg` on your system. If there is none, the first video
 downloads it once (about 60 MB, from
@@ -20,10 +51,24 @@ verified against a pinned checksum. Set `GHOSTFILE_NO_DOWNLOAD=1` to forbid it.
 ## For AI agents
 
 Every command takes `--json`; `clean` lists what it took out in `removedFields`.
-The package ships a skill that teaches an agent
-when and how to use it:
+The package ships a skill that teaches an agent when and how to use it:
 
 ```sh
 mkdir -p ~/.claude/skills/ghostfile
 npx ghostfile skill > ~/.claude/skills/ghostfile/SKILL.md
 ```
+
+## Limits
+
+Cleaning removes metadata, not what is visible in the picture: faces, licence
+plates or street signs stay. Videos are remuxed without re-encoding, so data
+embedded inside the video stream itself is not touched.
+
+## Contributing
+
+Bug reports, formats and fixes are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

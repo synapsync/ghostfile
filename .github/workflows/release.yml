@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # Uses npm trusted publishing (OIDC): no npm token is stored anywhere.
+  npm:
+    needs: ci
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    if: github.repository == 'synapsync/ghostfile'
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Publish if the package changed
+        id: publish
+        run: |
+          VERSION=$(node scripts/next-version.js)
+          if [ -z "$VERSION" ]; then
+            echo "npm already has this content; nothing to publish."
+            exit 0
+          fi
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm publish --access public
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub release
+        if: steps.publish.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ steps.publish.outputs.version }}" --target "$GITHUB_SHA" --generate-notes
