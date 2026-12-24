@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 
-import { FfmpegUnavailable, ffmpegPaths } from "./ffmpeg-binaries.js";
+import { FfmpegUnavailable, ffmpegPaths, ffprobePathNoDownload } from "./ffmpeg-binaries.js";
 import rules from "./rules.js";
 
 const run = promisify(execFile);
@@ -63,3 +63,40 @@ export const ffmpeg = async (input, args) =>
     ["-nostdin", "-v", "error", "-y", ...GUARDS, "-i", input, ...args],
     "ffmpeg could not run.",
   );
+
+/** Run a reader and keep stdout, stderr and the exit status, whatever they are. */
+async function capture(command, args, hint) {
+  try {
+    const { stdout, stderr } = await run(command, args, { maxBuffer: 64 * 1024 * 1024, timeout: 300_000 });
+    return { stdout, stderr, code: 0 };
+  } catch (error) {
+    if (error.code === "ENOENT") throw new MissingTool(hint);
+    if (typeof error.code !== "number" || error.killed || error.signal) {
+      throw new Error(`the metadata reader could not finish (${error.signal || error.code || "failed"})`);
+    }
+    return { stdout: error.stdout ?? "", stderr: error.stderr ?? "", code: error.code };
+  }
+}
+
+export const exiftoolCapture = (args) =>
+  capture(
+    bundledExiftool(),
+    ["-charset", "filename=utf8", ...args],
+    "exiftool could not run. On Linux and macOS it needs Perl installed.",
+  );
+
+/** Like ffprobe, but never downloads and reports warnings as well. */
+export const ffprobeCapture = async (path) => {
+  let command;
+  try {
+    command = await ffprobePathNoDownload();
+  } catch (error) {
+    if (error instanceof FfmpegUnavailable) throw new MissingTool(error.message);
+    throw error;
+  }
+  return capture(
+    command,
+    ["-v", "warning", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", path],
+    "ffprobe could not run.",
+  );
+};

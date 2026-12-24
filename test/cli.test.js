@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -398,4 +398,229 @@ test("a release gets the next patch only when the package changed", () => {
   assert.equal(nextVersion("0.1.0", "0.1.0", false), null);
   assert.equal(nextVersion("0.1.0", "0.1.3", true), "0.1.4");
   assert.equal(nextVersion("0.2.0", "0.1.3", true), "0.2.0");
+});
+
+const check = (...args) => {
+  const result = ghostfile("check", ...args, "--json");
+  return { status: result.status, out: JSON.parse(result.stdout) };
+};
+
+test("check: dirty, clean and categories", async () => {
+  const dir = scratch();
+  const photo = join(dir, "my photo ñ.jpg");
+  await makePhoto(photo);
+  const original = readFileSync(photo);
+
+  const dirty = check(photo);
+  assert.equal(dirty.status, 1);
+  assert.equal(dirty.out[0].file, photo);
+  assert.equal(dirty.out[0].status, "dirty");
+  assert.ok(dirty.out[0].fields.some((f) => f.key === "Make" && f.category === "device"));
+  assert.ok(dirty.out[0].fields.every((f) => Object.keys(f).sort().join() === "category,key"));
+  assert.doesNotMatch(JSON.stringify(dirty.out), /Canon|hola|Ana/);
+
+  const text = ghostfile("check", photo);
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /dirty/);
+  assert.match(text.stdout, /location/);
+  assert.doesNotMatch(text.stdout, /Canon|hola|Ana|40\.7/);
+
+  const subset = check(photo, "--categories", " Dates , DESCRIPTION");
+  assert.equal(subset.out[0].status, "dirty");
+  assert.ok(subset.out[0].fields.every((f) => ["dates", "description"].includes(f.category)));
+
+  assert.equal(ghostfile("clean", photo, "--keep", "author").status, 0);
+  const cleaned = photo.replace(".jpg", "-clean.jpg");
+  const filtered = check(cleaned, "--categories", "location,device");
+  assert.equal(filtered.status, 0);
+  assert.deepEqual(filtered.out[0], { file: cleaned, status: "clean", fields: [] });
+  assert.equal(check(cleaned).status, 1);
+  assert.deepEqual(readFileSync(photo), original);
+  assert.ok(!existsSync(join(dir, "my photo ñ-clean-clean.jpg")));
+});
+
+test("check: usage errors and file errors", async () => {
+  const dir = scratch();
+  const photo = join(dir, "a.jpg");
+  await makePhoto(photo);
+  writeFileSync(join(dir, "notes.txt"), "x");
+  symlinkSync(photo, join(dir, "link.jpg"));
+  mkdirSync(join(dir, "empty"));
+
+  for (const args of [
+    [],
+    [join(dir, "notes.txt")],
+    [join(dir, "link.jpg")],
+    [join(dir, "empty")],
+    [photo, "--categories", "locatoin"],
+    [photo, "--categories", " , "],
+    [photo, "--remove", "dates"],
+    [photo, "--output", dir],
+  ]) {
+    const result = ghostfile("check", ...args, "--json");
+    assert.equal(result.status, 2, args.join(" "));
+    assert.ok(JSON.parse(result.stdout).error);
+  }
+  assert.equal(ghostfile("read", photo, "--categories", "dates").status, 2);
+
+  const missing = check(join(dir, "gone.jpg"), photo);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.out[0].status, "error");
+  assert.ok(missing.out[0].error);
+  assert.equal(missing.out[1].status, "dirty");
+
+  writeFileSync(join(dir, "fake.png"), "not an image");
+  writeFileSync(join(dir, "truncated.jpg"), PIXEL.subarray(0, 60));
+  const broken = check(join(dir, "fake.png"), join(dir, "truncated.jpg"));
+  assert.equal(broken.status, 1);
+  for (const item of broken.out) assert.equal(item.status, "error", JSON.stringify(item));
+});
+
+test("check: folders are scanned recursively; symlinks and other files ignored; -- works", async () => {
+  const root = join(scratch(), "album");
+  mkdirSync(join(root, "sub"), { recursive: true });
+  await makePhoto(join(root, "sub", "-dash.jpg"));
+  writeFileSync(join(root, "readme.txt"), "x");
+  symlinkSync(join(root, "sub", "-dash.jpg"), join(root, "link.jpg"));
+
+  const result = check(root);
+  assert.deepEqual(result.out.map((item) => item.file), [join(root, "sub", "-dash.jpg")]);
+
+  const spawned = spawnSync(process.execPath, [bin, "check", "--json", "--", "sub/-dash.jpg"], {
+    encoding: "utf8", cwd: root,
+  });
+  assert.equal(spawned.status, 1);
+  assert.equal(JSON.parse(spawned.stdout)[0].status, "dirty");
+});
+
+test("check: videos", { skip: !hasFfmpeg }, () => {
+  const dir = scratch();
+  const video = join(dir, "clip.mp4");
+  ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x64:rate=5", "-t", "1", "-c:v", "mpeg4", "-metadata", "title=Viaje", video);
+  assert.equal(check(video).out[0].status, "dirty");
+  assert.equal(check(video, "--categories", "location").status, 0);
+
+  const bare = join(dir, "bare.mp4");
+  ffmpeg("-i", video, "-map_metadata", "-1", "-c", "copy", "-fflags", "+bitexact", "-flags:v", "+bitexact", bare);
+  assert.equal(check(bare).status, 0);
+
+  writeFileSync(join(dir, "bad.mp4"), "not a video");
+  assert.equal(check(join(dir, "bad.mp4")).out[0].status, "error");
+});
+
+test("check: help lists the command", () => {
+  const help = ghostfile("--help").stdout;
+  assert.match(help, /ghostfile check/);
+  assert.match(help, /--categories/);
+});
+
+test("check: nearest .ghostfile.json policy", async () => {
+  const root = scratch();
+  const photo = join(root, "p.jpg");
+  await makePhoto(photo);
+  const sub = join(root, "a", "b");
+  mkdirSync(sub, { recursive: true });
+  const run = (cwd, ...args) => {
+    const r = spawnSync(process.execPath, [bin, "check", photo, "--json", ...args], { encoding: "utf8", cwd });
+    return { status: r.status, out: JSON.parse(r.stdout) };
+  };
+  const policy = (dir, text) => writeFileSync(join(dir, ".ghostfile.json"), text);
+
+  assert.equal(run(sub).status, 1);
+  policy(root, '{"categories":[" Location "]}');
+  assert.equal(run(sub).status, 1);
+  policy(join(root, "a"), '{"categories":["dates"]}');
+  assert.equal(run(sub).status, 0, "nearest policy wins");
+  assert.equal(run(sub, "--categories", "location").status, 1, "flag replaces policy");
+
+  for (const bad of ["{", "[]", "{}", '{"categories":[]}', '{"categories":["location"],"x":1}',
+    '{"categories":["nope"]}', '{"categories":["location,dates"]}', '{"categories":[1]}', '{"categories":"location"}']) {
+    policy(join(root, "a"), bad);
+    const r = run(sub);
+    assert.equal(r.status, 2, bad);
+    assert.ok(r.out.error, bad);
+    assert.equal(run(sub, "--categories", "location").status, 1, "flag ignores bad policy");
+    assert.equal(run(sub, "--categories", "nope").status, 2);
+  }
+  rmSync(join(root, "a", ".ghostfile.json"));
+  mkdirSync(join(root, "a", ".ghostfile.json"));
+  assert.equal(run(sub).status, 2);
+
+  const r = spawnSync(process.execPath, [bin, "read", photo, "--json"], { encoding: "utf8", cwd: sub });
+  assert.equal(r.status, 0);
+});
+
+test("check --staged: reads the index, not the disk", async () => {
+  const repo = scratch();
+  const sh = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  const run = (cwd, ...args) => {
+    const r = spawnSync(process.execPath, [bin, "check", "--staged", "--json", ...args], { encoding: "utf8", cwd });
+    return { status: r.status, out: JSON.parse(r.stdout) };
+  };
+  sh("init", "-q");
+  sh("config", "user.email", "t@example.com");
+  sh("config", "user.name", "t");
+  mkdirSync(join(repo, "sub dir"));
+  assert.deepEqual(run(repo).out, [], "empty new repository");
+  assert.equal(run(repo).status, 0);
+
+  const dirty = join(repo, "sub dir", "-we\tird\nñ.jpg");
+  await makePhoto(dirty);
+  const cleanPhoto = join(repo, "clean.jpg");
+  writeFileSync(cleanPhoto, PIXEL);
+  writeFileSync(join(repo, "notes.txt"), "x");
+  writeFileSync(join(repo, "untracked.jpg"), PIXEL);
+  sh("add", "--", "sub dir", "clean.jpg", "notes.txt");
+  // Disk differs from the index: dirty file now clean, clean file now dirty.
+  writeFileSync(dirty, PIXEL);
+  await makePhoto(cleanPhoto);
+
+  const before = sh("status", "--porcelain=v1", "-z");
+  const result = run(join(repo, "sub dir"));
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.out.map((r) => [r.file, r.status]), [
+    ["clean.jpg", "clean"],
+    ["sub dir/-we\tird\nñ.jpg", "dirty"],
+  ]);
+  assert.equal(run(repo, "--categories", "dates").status, 0);
+  assert.equal(sh("status", "--porcelain=v1", "-z"), before, "index and tree untouched");
+
+  // Missing on disk, renamed, deleted.
+  sh("commit", "-qm", "one");
+  sh("mv", "clean.jpg", "moved.jpg");
+  sh("rm", "-qf", "--", "sub dir/-we\tird\nñ.jpg");
+  rmSync(join(repo, "moved.jpg"));
+  const after = run(repo);
+  assert.deepEqual(after.out.map((r) => [r.file, r.status]), [["moved.jpg", "clean"]]);
+  assert.equal(after.status, 0);
+
+  const leftovers = readdirSyncTmp();
+  assert.deepEqual(leftovers, []);
+});
+
+function readdirSyncTmp() {
+  return readdirSync(tmpdir()).filter((name) => name.startsWith("ghostfile-staged-"));
+}
+
+test("check --staged: unreadable staged file, usage errors", async () => {
+  const repo = scratch();
+  const sh = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  sh("init", "-q");
+  writeFileSync(join(repo, "bad.jpg"), "not a jpeg");
+  writeFileSync(join(repo, "ok.jpg"), PIXEL);
+  sh("add", ".");
+  const r = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], { encoding: "utf8", cwd: repo });
+  assert.equal(r.status, 1);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.map((x) => [x.file, x.status]), [["bad.jpg", "error"], ["ok.jpg", "clean"]]);
+  assert.deepEqual(readdirSyncTmp(), []);
+
+  const outside = scratch();
+  const bare = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], { encoding: "utf8", cwd: outside });
+  assert.equal(bare.status, 2);
+  assert.ok(JSON.parse(bare.stdout).error);
+  const withPath = spawnSync(process.execPath, [bin, "check", "--staged", "ok.jpg", "--json"], { encoding: "utf8", cwd: repo });
+  assert.equal(withPath.status, 2);
+  assert.ok(JSON.parse(withPath.stdout).error);
+  assert.match(ghostfile("--help").stdout, /--staged/);
 });

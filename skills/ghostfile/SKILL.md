@@ -53,6 +53,25 @@ original had and the copy no longer does), `removed` (their count) and
 
 If an output already exists, ask before using `--force`.
 
+## Pass/fail before sharing
+
+    ghostfile check <file|folder>... [--categories location,dates] --json
+    ghostfile check --staged [--categories location,dates] --json
+
+`--staged` (no paths, inside a Git worktree) checks the staged bytes of added, changed
+and renamed photos and videos, not the files on disk; names are repository-relative with
+`/`. Categories: `--categories`, else the nearest `.ghostfile.json` above the working
+directory, else all. Example:
+
+    $ ghostfile check --staged --json
+    [{"file": "photos/trip 1.jpg", "status": "dirty", "fields": [{"key": "GPSLatitude", "category": "location"}]}]
+
+Nothing eligible staged gives `[]` and exit 0. Exit 2: not a worktree, or paths given.
+
+Returns `{file, status: clean|dirty|error, fields: [{key, category}]}` per file
+(`error` instead of `fields` on failure). It never shows values, writes copies
+or downloads tools. Exit 0 only if everything is clean.
+
 ## Exit codes
 
 0 done; 1 some file failed or kept metadata (read the results); 2 nothing was

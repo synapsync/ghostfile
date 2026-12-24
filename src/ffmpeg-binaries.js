@@ -109,3 +109,22 @@ export function ffmpegPaths() {
   found ??= locate();
   return found;
 }
+
+let foundProbe;
+
+/**
+ * ffprobe from the system or from the cache, never downloaded: for commands
+ * that only inspect files and must not fetch anything.
+ */
+export function ffprobePathNoDownload() {
+  foundProbe ??= (async () => {
+    if (await onPath("ffprobe")) return "ffprobe";
+    const cached = join(cacheDir(), process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
+    if (await stat(cached).catch(() => null)) return cached;
+    throw new FfmpegUnavailable(
+      "Videos need ffprobe (part of ffmpeg), which is not installed or cached. " +
+        "check does not download it: install ffmpeg or run ghostfile read/clean on a video once.",
+    );
+  })();
+  return foundProbe;
+}

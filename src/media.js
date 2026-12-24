@@ -3,7 +3,7 @@ import { extname } from "node:path";
 
 import { CATEGORIES, classifyKey } from "./categories.js";
 import rules from "./rules.js";
-import { exiftool, ffmpeg, ffprobe } from "./tools.js";
+import { exiftool, exiftoolCapture, ffmpeg, ffprobe, ffprobeCapture } from "./tools.js";
 
 const IMAGE_EXTS = new Set(rules.imageExtensions);
 const VIDEO_EXTS = new Set(rules.videoExtensions);
@@ -283,4 +283,52 @@ export async function residual(path, kind, remove) {
   const left = await readMetadata(path, kind);
   if (everything(remove)) return Object.keys(left);
   return Object.keys(left).filter((key) => alwaysDropped(left, key) || remove.has(classifyKey(key)));
+}
+
+// Reader diagnostics that mean the media is damaged or the inspection is
+// incomplete. Anything else a reader says is informational.
+const PROBLEM =
+  /truncat|corrupt|malformed|invalid|damaged|incomplete|premature|unexpected|end of file|format error|\berror\b|\bbad\b|moov atom|could not|couldn't|cannot|can't|unable|failed|not installed|missing|too (small|large|many|short)|exceeds|out of range|illegal|overread|zero.length|empty|unsupported|unknown file type|suspicious/i;
+
+const asList = (value) => (value === undefined ? [] : [value].flat().map(String));
+const oneLine = (text) => text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200);
+
+/**
+ * Count the metadata of a file without writing anything or downloading tools.
+ * Resolves to the reportable `{ key: value }` pairs; throws when the file is
+ * unreadable or invalid, or the reader could not complete the inspection.
+ */
+export async function inspectFile(path, kind) {
+  if (kind === "image") {
+    const { stdout, stderr, code } = await exiftoolCapture(["-j", path]);
+    let data;
+    try {
+      [data] = JSON.parse(stdout || "[]");
+    } catch {
+      data = undefined;
+    }
+    if (!data) throw new Error(oneLine(stderr.trim().split("\n").pop() || "") || "the file could not be read");
+    const errors = asList(data.Error);
+    if (errors.length > 0) throw new Error(oneLine(errors[0]) || "the file could not be read");
+    const bad = asList(data.Warning).find((text) => !/^\[minor\]/i.test(text) && PROBLEM.test(text));
+    if (bad) throw new Error(oneLine(bad));
+    if (code !== 0) throw new Error(oneLine(stderr.trim().split("\n").pop() || "") || "the file could not be read");
+    if (!/^image\//.test(String(data.MIMEType))) throw new Error("not a valid image");
+    const { Warning, Error: _, ...rest } = data;
+    return Object.fromEntries(Object.entries(rest).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+  }
+
+  const { stdout, stderr, code } = await ffprobeCapture(path);
+  const lines = stderr.split("\n").map(oneLine).filter(Boolean);
+  if (code !== 0) throw new Error(lines.pop() || "the file could not be read");
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new Error("the file could not be read");
+  }
+  const bad = lines.find((line) => PROBLEM.test(line));
+  if (bad) throw new Error(bad);
+  if (!data.format || (data.streams ?? []).length === 0) throw new Error("no readable streams found");
+  return videoMetadata(data, {});
 }
