@@ -1,4 +1,5 @@
-import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -28,10 +29,13 @@ Options for check
   --staged                Check what is about to be committed: the staged bytes of added,
                           changed and renamed photos and videos (not the files on disk).
                           Run inside a Git worktree, without paths; names are reported
-                          relative to the repository root. For a pre-commit hook
-  --categories <list>     Count only these categories (default: the nearest
-                          .ghostfile.json policy above the working directory, else all).
-                          Nothing is written or downloaded; metadata values are never shown
+                          relative to the repository root.
+  --categories <list>     Count only these categories. By default, use the nearest .ghostfile.json
+                          in the working directory or its ancestors, else all categories.
+                          Policy example: {"categories": ["location", "dates"]}
+                          Check keeps metadata values private and downloads no tools.
+                          Check reads metadata without decoding video frames. A video
+                          cut off in a way ffprobe does not report can pass.
 
 Common
   --json                  Machine-readable output, errors included
@@ -63,9 +67,8 @@ async function policyCategories() {
   let dir = process.cwd();
   for (;;) {
     const file = join(dir, POLICY_FILE);
-    let text;
     try {
-      text = await readFile(file, "utf8");
+      await lstat(file);
     } catch (error) {
       if (error.code !== "ENOENT") throw new UsageError(`Cannot read ${file}: ${error.code ?? error.message}`);
       const parent = dirname(dir);
@@ -74,9 +77,24 @@ async function policyCategories() {
       continue;
     }
     const bad = (why) => new UsageError(`Invalid policy ${file}: ${why}`);
+    let text;
+    try {
+      if (!(await stat(file)).isFile()) throw bad("expected a regular file.");
+      // Nonblocking open also avoids hanging if a file is swapped for a FIFO.
+      const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        if (!(await handle.stat()).isFile()) throw bad("expected a regular file.");
+        text = await handle.readFile("utf8");
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (error instanceof UsageError) throw error;
+      throw new UsageError(`Cannot read ${file}: ${error.code ?? error.message}`);
+    }
     let policy;
     try {
-      policy = JSON.parse(text);
+      policy = JSON.parse(text.replace(/^\uFEFF/, ""));
     } catch {
       throw bad("not valid JSON.");
     }

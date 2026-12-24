@@ -8,7 +8,11 @@ import { kindOf } from "./media.js";
 /** Run git, collecting stdout as bytes. Rejects with a message when git fails. */
 function git(args, { toFd } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", args, { stdio: ["ignore", toFd ?? "pipe", "pipe"], windowsHide: true });
+    const child = spawn("git", args, {
+      stdio: ["ignore", toFd ?? "pipe", "pipe"],
+      windowsHide: true,
+      env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+    });
     const out = [];
     const err = [];
     child.stdout?.on("data", (chunk) => out.push(chunk));
@@ -39,7 +43,7 @@ export async function insideWorktree() {
 export async function stagedFiles() {
   const raw = await git([
     "diff", "--cached", "--raw", "-z", "--no-renames", "--no-relative", "--no-ext-diff", "--no-textconv",
-    "--ignore-submodules=all", "--diff-filter=ACMRT",
+    "--ignore-submodules=all", "--diff-filter=ACMRT", "--no-abbrev", "--ita-invisible-in-index",
   ]);
   const parts = raw.toString("utf8").split("\0");
   const files = [];
@@ -53,17 +57,7 @@ export async function stagedFiles() {
   return files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-let live;
-const dropLive = () => {
-  if (live) rmSync(live, { recursive: true, force: true });
-  live = undefined;
-};
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.on(signal, () => {
-    dropLive();
-    process.exit(2);
-  });
-}
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 /**
  * Give `use` a temporary file holding the staged bytes of a blob, named only
@@ -71,23 +65,31 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
  */
 export async function withStagedCopy(file, use) {
   const dir = mkdtempSync(join(tmpdir(), "ghostfile-staged-"));
-  live = dir;
+  const listeners = SIGNALS.map((signal) => [signal, () => {
+    try {
+      cleanup();
+    } finally {
+      process.kill(process.pid, signal);
+    }
+  }]);
+  function cleanup() {
+    for (const [signal, listener] of listeners) process.removeListener(signal, listener);
+    rmSync(dir, { recursive: true, force: true });
+  }
+  for (const [signal, listener] of listeners) process.on(signal, listener);
   try {
     const extension = extname(file.name).toLowerCase();
     const path = join(dir, `staged${/^\.[a-z0-9]+$/.test(extension) ? extension : ""}`);
     const fd = openSync(path, "w", 0o600);
     try {
-      await git(["cat-file", "blob", file.oid], { toFd: fd });
+      await git(["cat-file", "blob", file.oid], { toFd: fd }).catch(() => {
+        throw new Error("the staged blob could not be read");
+      });
     } finally {
       closeSync(fd);
     }
-    try {
-      return await use(path);
-    } catch (error) {
-      error.message = error.message.split(path).join(file.name).split(dir).join("");
-      throw error;
-    }
+    return await use(path);
   } finally {
-    dropLive();
+    cleanup();
   }
 }

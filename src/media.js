@@ -291,7 +291,18 @@ const PROBLEM =
   /truncat|corrupt|malformed|invalid|damaged|incomplete|premature|unexpected|end of file|format error|\berror\b|\bbad\b|moov atom|could not|couldn't|cannot|can't|unable|failed|not installed|missing|too (small|large|many|short)|exceeds|out of range|illegal|overread|zero.length|empty|unsupported|unknown file type|suspicious/i;
 
 const asList = (value) => (value === undefined ? [] : [value].flat().map(String));
-const oneLine = (text) => text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200);
+// ExifTool validation also checks metadata conventions, including recommended
+// EXIF tags that cameras and editors leave out of otherwise readable JPEGs.
+const IMAGE_NOTE = /^\[minor\]|wrong extension|^(?:Missing required \S+|Invalid value for) \w+ tag 0x[\da-f]+ /i;
+const BROKEN_IMAGE = /bad CRC|missing .*\b(?:EOI|IEND)\b/i;
+
+function videoProblem(line) {
+  const prefixes = line.match(/^(?:\s*\[[^\]]*\])*/)[0];
+  if (/\[(?:fatal|panic|error)\]/i.test(prefixes)) return true;
+  if (/\[(?:info|verbose|debug|trace)\]/i.test(prefixes)) return false;
+  const message = line.slice(prefixes.length);
+  return /\bpartial file\b/i.test(message) || PROBLEM.test(message);
+}
 
 /**
  * Count the metadata of a file without writing anything or downloading tools.
@@ -299,36 +310,52 @@ const oneLine = (text) => text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().sl
  * unreadable or invalid, or the reader could not complete the inspection.
  */
 export async function inspectFile(path, kind) {
+  const unreadable = "the file could not be read";
+  const malformed = "the file is malformed or truncated";
   if (kind === "image") {
-    const { stdout, stderr, code } = await exiftoolCapture(["-j", path]);
+    // Validation can discover additional tags. Keep the normal read and the
+    // validation separate, sharing a process. Family 4 preserves duplicate warnings.
+    const { stdout, stderr, code } = await exiftoolCapture([
+      "-j", "-echo3", "ghostfile-validation ${status}", "-execute",
+      "-j", "-a", "-G4", "-validate", "-Warning", "-Error",
+      "-common_args", "-charset", "filename=utf8", path,
+    ]);
+    const [metadataJson, readCode, validationJson] = stdout.split(/\r?\nghostfile-validation (\d+)\r?\n/);
     let data;
+    let validation;
     try {
-      [data] = JSON.parse(stdout || "[]");
+      [data] = JSON.parse(metadataJson);
+      [validation] = JSON.parse(validationJson);
     } catch {
-      data = undefined;
+      throw new Error(unreadable);
     }
-    if (!data) throw new Error(oneLine(stderr.trim().split("\n").pop() || "") || "the file could not be read");
-    const errors = asList(data.Error);
-    if (errors.length > 0) throw new Error(oneLine(errors[0]) || "the file could not be read");
-    const bad = asList(data.Warning).find((text) => !/^\[minor\]/i.test(text) && PROBLEM.test(text));
-    if (bad) throw new Error(oneLine(bad));
-    if (code !== 0) throw new Error(oneLine(stderr.trim().split("\n").pop() || "") || "the file could not be read");
+    if (!data || !validation || readCode !== "0" || data.Error !== undefined || /^Error:/im.test(stderr)) {
+      throw new Error(unreadable);
+    }
+    const warnings = asList(data.Warning);
+    for (const [name, value] of Object.entries(validation)) {
+      if (/(?:^|:)Error$/.test(name)) throw new Error(unreadable);
+      if (/(?:^|:)Warning$/.test(name)) warnings.push(...asList(value));
+    }
+    if (warnings.some((note) => BROKEN_IMAGE.test(note) || (!IMAGE_NOTE.test(note) && PROBLEM.test(note)))) {
+      throw new Error(malformed);
+    }
+    // Some ExifTool versions use exit 1 for validation warnings.
+    if (code !== 0 && !(code === 1 && warnings.length)) throw new Error(unreadable);
     if (!/^image\//.test(String(data.MIMEType))) throw new Error("not a valid image");
-    const { Warning, Error: _, ...rest } = data;
-    return Object.fromEntries(Object.entries(rest).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+    const { Warning, ...fields } = data;
+    return Object.fromEntries(Object.entries(fields).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
   }
 
   const { stdout, stderr, code } = await ffprobeCapture(path);
-  const lines = stderr.split("\n").map(oneLine).filter(Boolean);
-  if (code !== 0) throw new Error(lines.pop() || "the file could not be read");
+  if (code !== 0) throw new Error(unreadable);
   let data;
   try {
     data = JSON.parse(stdout);
   } catch {
-    throw new Error("the file could not be read");
+    throw new Error(unreadable);
   }
-  const bad = lines.find((line) => PROBLEM.test(line));
-  if (bad) throw new Error(bad);
-  if (!data.format || (data.streams ?? []).length === 0) throw new Error("no readable streams found");
+  if (stderr.split("\n").some(videoProblem)) throw new Error(malformed);
+  if (!data?.format || (data.streams ?? []).length === 0) throw new Error("no readable streams found");
   return videoMetadata(data, {});
 }

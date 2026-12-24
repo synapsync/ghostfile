@@ -72,7 +72,7 @@ async function capture(command, args, hint) {
   } catch (error) {
     if (error.code === "ENOENT") throw new MissingTool(hint);
     if (typeof error.code !== "number" || error.killed || error.signal) {
-      throw new Error(`the metadata reader could not finish (${error.signal || error.code || "failed"})`);
+      throw new Error("the metadata reader could not finish");
     }
     return { stdout: error.stdout ?? "", stderr: error.stderr ?? "", code: error.code };
   }
@@ -81,7 +81,7 @@ async function capture(command, args, hint) {
 export const exiftoolCapture = (args) =>
   capture(
     bundledExiftool(),
-    ["-charset", "filename=utf8", ...args],
+    args,
     "exiftool could not run. On Linux and macOS it needs Perl installed.",
   );
 
@@ -96,7 +96,7 @@ export const ffprobeCapture = async (path) => {
   }
   return capture(
     command,
-    ["-v", "warning", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", path],
+    ["-v", "level+warning", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", path],
     "ffprobe could not run.",
   );
 };

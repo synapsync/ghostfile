@@ -58,22 +58,29 @@ If an output already exists, ask before using `--force`.
     ghostfile check <file|folder>... [--categories location,dates] --json
     ghostfile check --staged [--categories location,dates] --json
 
-`--staged` (no paths, inside a Git worktree) checks the staged bytes of added, changed
-and renamed photos and videos, not the files on disk; names are repository-relative with
-`/`. Categories: `--categories`, else the nearest `.ghostfile.json` above the working
-directory, else all. Example:
+`--staged` takes no paths and runs inside a Git worktree. It checks the staged bytes
+of added, changed and renamed photos and videos. Results use repository-relative names.
+Intent-to-add entries (`git add -N`) are skipped.
+
+`--categories` overrides the nearest `.ghostfile.json` in the working directory or its
+ancestors. Example policy: `{"categories": ["location", "dates"]}`. Without either,
+all categories count. An invalid or unreadable nearest policy is a usage error.
 
     $ ghostfile check --staged --json
     [{"file": "photos/trip 1.jpg", "status": "dirty", "fields": [{"key": "GPSLatitude", "category": "location"}]}]
 
-Nothing eligible staged gives `[]` and exit 0. Exit 2: not a worktree, or paths given.
-
-Returns `{file, status: clean|dirty|error, fields: [{key, category}]}` per file
-(`error` instead of `fields` on failure). It never shows values, writes copies
-or downloads tools. Exit 0 only if everything is clean.
+Each file has `file`, `status` (`clean`, `dirty` or `error`) and `fields`
+(`[{key, category}]`), or an `error` message on failure. Check keeps values private,
+leaves no copies behind and uses installed or cached readers. It reads video metadata
+without decoding frames. A video cut off in a way ffprobe does not report can pass.
 
 ## Exit codes
 
-0 done; 1 some file failed or kept metadata (read the results); 2 nothing was
-done (bad arguments, missing file). If the system has no `ffmpeg`, the first
-video downloads it once (about 60 MB); expect that call to take longer.
+For `check`, exit 0 means every file is clean. With nothing eligible staged it
+returns `[]` and exits 0. Exit 1 means metadata was found or a file could not be read,
+including a missing supported file. Exit 2 means a usage error, such as passing
+paths with `--staged` or running `--staged` outside a Git worktree.
+
+For `read` and `clean`, exit 0 means done, exit 1 means a file failed or kept
+metadata, and exit 2 covers bad arguments such as a missing file. On the first
+video, `read` and `clean` may download ffmpeg if it is absent (about 60 MB).

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { delimiter, join } from "node:path";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
@@ -34,7 +35,24 @@ async function makePhoto(path) {
   ]);
 }
 
-const scratch = () => mkdtempSync(join(tmpdir(), "ghostfile-test-"));
+const scratchDirs = [];
+const scratch = () => {
+  const dir = mkdtempSync(join(tmpdir(), "ghostfile-test-"));
+  scratchDirs.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const gitEnv = {
+  ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  GIT_CONFIG_COUNT: "0", GIT_NO_REPLACE_OBJECTS: "",
+};
+delete gitEnv.GIT_CONFIG_PARAMETERS;
+delete gitEnv.GIT_NO_REPLACE_OBJECTS;
+const gitIn = (cwd, ...args) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
+const withTemp = (env, dir) => ({ ...env, TMPDIR: dir, TMP: dir, TEMP: dir });
 
 test("every known key lands in its category", () => {
   const cases = new URL("./category_cases.json", import.meta.url);
@@ -521,7 +539,7 @@ test("check: nearest .ghostfile.json policy", async () => {
   const sub = join(root, "a", "b");
   mkdirSync(sub, { recursive: true });
   const run = (cwd, ...args) => {
-    const r = spawnSync(process.execPath, [bin, "check", photo, "--json", ...args], { encoding: "utf8", cwd });
+    const r = spawnSync(process.execPath, [bin, "check", photo, "--json", ...args], { encoding: "utf8", cwd, env: gitEnv });
     return { status: r.status, out: JSON.parse(r.stdout) };
   };
   const policy = (dir, text) => writeFileSync(join(dir, ".ghostfile.json"), text);
@@ -552,9 +570,12 @@ test("check: nearest .ghostfile.json policy", async () => {
 
 test("check --staged: reads the index, not the disk", async () => {
   const repo = scratch();
-  const sh = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  const temp = scratch();
+  const sh = (...args) => gitIn(repo, ...args);
   const run = (cwd, ...args) => {
-    const r = spawnSync(process.execPath, [bin, "check", "--staged", "--json", ...args], { encoding: "utf8", cwd });
+    const r = spawnSync(process.execPath, [bin, "check", "--staged", "--json", ...args], {
+      encoding: "utf8", cwd, env: withTemp(gitEnv, temp),
+    });
     return { status: r.status, out: JSON.parse(r.stdout) };
   };
   sh("init", "-q");
@@ -594,33 +615,313 @@ test("check --staged: reads the index, not the disk", async () => {
   assert.deepEqual(after.out.map((r) => [r.file, r.status]), [["moved.jpg", "clean"]]);
   assert.equal(after.status, 0);
 
-  const leftovers = readdirSyncTmp();
-  assert.deepEqual(leftovers, []);
+  assert.deepEqual(readdirSync(temp), []);
 });
-
-function readdirSyncTmp() {
-  return readdirSync(tmpdir()).filter((name) => name.startsWith("ghostfile-staged-"));
-}
 
 test("check --staged: unreadable staged file, usage errors", async () => {
   const repo = scratch();
-  const sh = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  const temp = scratch();
+  const sh = (...args) => gitIn(repo, ...args);
   sh("init", "-q");
   writeFileSync(join(repo, "bad.jpg"), "not a jpeg");
   writeFileSync(join(repo, "ok.jpg"), PIXEL);
   sh("add", ".");
-  const r = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], { encoding: "utf8", cwd: repo });
+  const r = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], {
+    encoding: "utf8", cwd: repo, env: withTemp(gitEnv, temp),
+  });
   assert.equal(r.status, 1);
   const out = JSON.parse(r.stdout);
   assert.deepEqual(out.map((x) => [x.file, x.status]), [["bad.jpg", "error"], ["ok.jpg", "clean"]]);
-  assert.deepEqual(readdirSyncTmp(), []);
+  assert.deepEqual(readdirSync(temp), []);
 
   const outside = scratch();
   const bare = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], { encoding: "utf8", cwd: outside });
   assert.equal(bare.status, 2);
   assert.ok(JSON.parse(bare.stdout).error);
-  const withPath = spawnSync(process.execPath, [bin, "check", "--staged", "ok.jpg", "--json"], { encoding: "utf8", cwd: repo });
+  const withPath = spawnSync(process.execPath, [bin, "check", "--staged", "ok.jpg", "--json"], { encoding: "utf8", cwd: repo, env: gitEnv });
   assert.equal(withPath.status, 2);
   assert.ok(JSON.parse(withPath.stdout).error);
   assert.match(ghostfile("--help").stdout, /--staged/);
 });
+
+test("check: JPEG without EOI is an error despite readable fields", () => {
+  const dir = scratch();
+  const photo = join(dir, "no-eoi.jpg");
+  writeFileSync(photo, PIXEL.subarray(0, -2));
+  assert.equal(check(photo).out[0].status, "error");
+});
+
+test("check: PNG with a wrong IHDR CRC is an error", () => {
+  const dir = scratch();
+  const photo = join(dir, "wrong-crc.png");
+  const png = readFileSync(new URL("../assets/icon.png", import.meta.url));
+  png[29] ^= 1; // First byte of the IHDR CRC.
+  writeFileSync(photo, png);
+  assert.equal(check(photo).out[0].status, "error");
+});
+
+test("check: valid JPEG with EXIF conformance warnings keeps the read fields", async () => {
+  const photo = join(scratch(), "camera.jpg");
+  writeFileSync(photo, readFileSync(new URL("../assets/banner.jpg", import.meta.url)));
+  await exiftool(["-overwrite_original", "-DateTimeOriginal=2026:12:24 10:00:00",
+    "-IFD0:Artist=Ana", "-IFD1:Artist=Thumbnail", photo]);
+  const [validation] = JSON.parse(await exiftool(["-j", "-G4", "-validate", "-Warning", photo]));
+  assert.match(validation[":Warning"], /Missing required JPEG ExifIFD tag/);
+  assert.deepEqual(check(photo).out[0].fields, read(photo).fields.map(({ key, category }) => ({ key, category })));
+  assert.equal(check(photo, "--categories", "location").status, 0);
+
+  const jpeg = readFileSync(photo);
+  const caption = Buffer.from("comment after the scan");
+  const marker = Buffer.from([0xff, 0xfe, 0, caption.length + 2]);
+  writeFileSync(photo, Buffer.concat([jpeg.subarray(0, -2), marker, caption, jpeg.subarray(-2)]));
+  assert.ok(!keys(photo).includes("Comment"));
+  assert.deepEqual(check(photo).out[0].fields, read(photo).fields.map(({ key, category }) => ({ key, category })));
+});
+
+for (const substitution of ["tag", "replacement object"]) {
+  test(`check --staged: a ${substitution} cannot redirect the index blob`, async () => {
+    const repo = scratch();
+    const git = (...args) => gitIn(repo, ...args);
+    git("init", "-q", "--object-format=sha1");
+    await makePhoto(join(repo, "gps.jpg"));
+    writeFileSync(join(repo, "clean.jpg"), PIXEL);
+    git("add", "--", "gps.jpg");
+    const full = git("rev-parse", ":gps.jpg");
+    const clean = git("hash-object", "-w", "clean.jpg");
+    if (substitution === "tag") {
+      const short = git("-c", "core.abbrev=12", "rev-parse", "--short", full);
+      git("config", "core.abbrev", "12");
+      git("tag", short, clean);
+    } else {
+      git("replace", full, clean);
+    }
+    const result = spawnSync(process.execPath, [
+      bin, "check", "--staged", "--categories", "location", "--json",
+    ], { cwd: repo, env: gitEnv, encoding: "utf8" });
+    assert.equal(result.status, 1, result.stdout);
+    assert.equal(JSON.parse(result.stdout)[0].status, "dirty");
+  });
+}
+
+test("check --staged: intent-to-add leaves nothing to inspect", () => {
+  const repo = scratch();
+  gitIn(repo, "init", "-q");
+  writeFileSync(join(repo, "intent.jpg"), PIXEL);
+  gitIn(repo, "add", "-N", "--", "intent.jpg");
+  const result = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], {
+    cwd: repo, env: gitEnv, encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout), []);
+});
+
+test("check: an empty argument never scans the current directory", () => {
+  const cwd = scratch();
+  writeFileSync(join(cwd, "photo.jpg"), PIXEL);
+  const result = spawnSync(process.execPath, [bin, "check", "", "--json"], { cwd, encoding: "utf8" });
+  assert.equal(result.status, 2);
+  assert.ok(JSON.parse(result.stdout).error);
+});
+
+function policyFixture() {
+  const root = scratch();
+  const cwd = join(root, "child");
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, "photo.jpg"), PIXEL);
+  writeFileSync(join(root, ".ghostfile.json"), '{"categories":["location"]}');
+  const path = join(cwd, ".ghostfile.json");
+  const run = (...args) => spawnSync(process.execPath, [bin, "check", "photo.jpg", "--json", ...args], {
+    cwd, encoding: "utf8", timeout: 3000, killSignal: "SIGKILL",
+  });
+  return { path, run };
+}
+
+test("check: a dangling nearest policy is an error unless overridden", { skip: process.platform === "win32" }, () => {
+  const { path, run } = policyFixture();
+  symlinkSync("missing.json", path);
+  const result = run();
+  assert.equal(result.status, 2, result.stdout);
+  assert.match(JSON.parse(result.stdout).error, /\.ghostfile\.json/);
+  assert.equal(run("--categories", "location").status, 0);
+  writeFileSync(join(path, "..", "missing.json"), '{"categories":["location"]}');
+  assert.equal(run().status, 0, "a link to a regular policy works");
+});
+
+test("check: a FIFO policy is rejected without waiting for a writer", { skip: process.platform === "win32" }, () => {
+  const { path, run } = policyFixture();
+  execFileSync("mkfifo", [path]);
+  const result = run();
+  assert.ifError(result.error);
+  assert.equal(result.status, 2, result.stdout);
+  assert.match(JSON.parse(result.stdout).error, /\.ghostfile\.json/);
+});
+
+test("check: an unreadable nearest policy produces a usage error", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, () => {
+  const { path, run } = policyFixture();
+  writeFileSync(path, '{"categories":["location"]}');
+  chmodSync(path, 0);
+  const result = run();
+  assert.equal(result.status, 2, result.stdout);
+  assert.match(JSON.parse(result.stdout).error, /\.ghostfile\.json/);
+});
+
+test("check: nearest policy may have a UTF-8 BOM", () => {
+  const { path, run } = policyFixture();
+  writeFileSync(path, '\uFEFF{"categories":["location"]}');
+  const result = run();
+  assert.equal(result.status, 0, result.stdout);
+  assert.equal(JSON.parse(result.stdout)[0].status, "clean");
+});
+
+test("check: help and agent instructions explain policy and inspection limits", () => {
+  const help = ghostfile("--help").stdout;
+  const skill = ghostfile("skill").stdout;
+  for (const doc of [help, skill]) {
+    assert.match(doc, /\.ghostfile\.json/);
+    assert.match(doc, /"categories"\s*:/);
+    assert.match(doc, /frames/);
+  }
+  assert.match(skill, /missing supported (file|path)/i);
+  assert.match(skill, /read.*clean.*download/i);
+});
+
+// Fake readers provide deterministic diagnostics and keep an inspection in
+// progress long enough to deliver a signal. They are only used in these tests.
+function fakeReader(name, source) {
+  const cwd = scratch();
+  const reader = join(cwd, `${name}.cjs`);
+  writeFileSync(reader, source);
+  writeFileSync(join(cwd, name), '#!/bin/sh\nexec "$GHOSTFILE_TEST_NODE" "$GHOSTFILE_TEST_READER" "$@"\n', { mode: 0o755 });
+  const env = {
+    ...gitEnv, PATH: cwd + delimiter + process.env.PATH,
+    GHOSTFILE_TEST_NODE: process.execPath, GHOSTFILE_TEST_READER: reader, GHOSTFILE_NO_DOWNLOAD: "1",
+  };
+  const nodeArgs = [];
+  if (name === "exiftool") {
+    // Simulate the supported system fallback even when npm installed the optional reader.
+    const preload = join(cwd, "no-vendored.cjs");
+    writeFileSync(preload, `
+      const Module = require("node:module");
+      const resolve = Module._resolveFilename;
+      Module._resolveFilename = function (name, ...args) {
+        if (name === "exiftool-vendored.pl") throw new Error("optional dependency absent");
+        return resolve.call(this, name, ...args);
+      };
+    `);
+    nodeArgs.push("--require", preload);
+  }
+  return { cwd, env, nodeArgs };
+}
+
+for (const kind of ["Warning", "Error", "stderr"]) {
+  test(`check: reader ${kind} never exposes a diagnostic value`, { skip: process.platform === "win32" }, () => {
+    const secret = "PRIVATE-caption-7b51";
+    const diagnostic = `Invalid metadata: ${secret}`;
+    const video = kind === "stderr";
+    const { cwd, env, nodeArgs } = fakeReader(video ? "ffprobe" : "exiftool", video ? `
+      console.log(JSON.stringify({ format: {}, streams: [{}] }));
+      console.error(${JSON.stringify(diagnostic)});
+    ` : `
+      console.log(JSON.stringify([{ MIMEType: "image/jpeg", ${kind}: ${JSON.stringify(diagnostic)} }]));
+      if (process.argv.includes("-execute")) {
+        console.log("ghostfile-validation 0");
+        console.log(JSON.stringify([{ ":Validate": "OK" }]));
+      }
+    `);
+    const file = video ? "private.mp4" : "private.jpg";
+    writeFileSync(join(cwd, file), "");
+    const results = [[], ["--json"]].map((args) => {
+      const result = spawnSync(process.execPath, [...nodeArgs, bin, "check", file, ...args], {
+        cwd, env, encoding: "utf8",
+      });
+      assert.equal(result.status, 1, result.stdout);
+      if (args.length) assert.equal(JSON.parse(result.stdout)[0].status, "error");
+      return result.stdout + result.stderr;
+    });
+    assert.doesNotMatch(results.join("\n"), new RegExp(secret));
+  });
+}
+
+test("check: real MP4 and Matroska truncations fail even when ffprobe exits 0", { skip: !hasFfmpeg }, () => {
+  const dir = scratch();
+  for (const [extension, marker, extra] of [
+    ["mp4", Buffer.from("mdat"), 0],
+    ["mkv", Buffer.from("1f43b675", "hex"), 4], // Matroska Cluster element ID.
+  ]) {
+    const full = join(dir, `full.${extension}`);
+    const cut = join(dir, `cut.${extension}`);
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=32x32:rate=10", "-t", "1", "-c:v", "mpeg4",
+      ...(extension === "mp4" ? ["-movflags", "+faststart"] : []), full);
+    const bytes = readFileSync(full);
+    const offset = bytes.indexOf(marker);
+    assert.ok(offset > 0);
+    writeFileSync(cut, bytes.subarray(0, offset + extra));
+    const probe = spawnSync("ffprobe", ["-v", "warning", "-show_format", "-show_streams", cut], { encoding: "utf8" });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.match(probe.stderr, extension === "mp4" ? /partial file/i : /file ended prematurely/i);
+    const result = check(cut);
+    assert.equal(result.out[0].status, "error");
+    assert.equal(result.status, 1);
+  }
+});
+
+for (const [diagnostic, status] of [
+  // Isolate the partial-file diagnostic from other warnings a real probe emits.
+  ["[mov,mp4 @ 0x123] stream 0, offset 0x100: partial file", "error"],
+  ["[mov @ 0x123] [info] invalid dates are displayed as text", "clean"],
+  ["[mov @ 0x123] [warning] deprecated pixel format used", "clean"],
+]) {
+  test(`check: video diagnostic ${diagnostic} is ${status}`, { skip: process.platform === "win32" }, () => {
+    const { cwd, env } = fakeReader("ffprobe", `
+      if (!process.argv.includes("-version")) {
+        console.log(JSON.stringify({ format: {}, streams: [{}] }));
+        console.error(${JSON.stringify(diagnostic)});
+      }
+    `);
+    writeFileSync(join(cwd, "clip.mp4"), "");
+    const result = spawnSync(process.execPath, [bin, "check", "clip.mp4", "--json"], { cwd, env, encoding: "utf8" });
+    assert.equal(JSON.parse(result.stdout)[0].status, status);
+    assert.equal(result.status, status === "error" ? 1 : 0);
+  });
+}
+
+for (const command of ["read", "clean", "check"]) {
+  test(`${command}: SIGTERM preserves the signal and cleans staged copies`, { skip: process.platform === "win32" }, async (t) => {
+    const { cwd, env, nodeArgs } = fakeReader("exiftool", `
+      const fs = require("node:fs");
+      fs.writeFileSync("reader-ready", process.argv.at(-1));
+      const timer = setInterval(() => {
+        if (fs.existsSync("reader-release")) clearInterval(timer);
+      }, 20);
+      setTimeout(() => clearInterval(timer), 5000).unref();
+    `);
+    writeFileSync(join(cwd, "photo.jpg"), PIXEL);
+    const temp = join(cwd, "temp");
+    mkdirSync(temp);
+    if (command === "check") {
+      gitIn(cwd, "init", "-q");
+      gitIn(cwd, "add", "--", "photo.jpg");
+    }
+    const child = spawn(process.execPath, [...nodeArgs, bin, command, command === "check" ? "--staged" : "photo.jpg"], {
+      cwd, env: withTemp(env, temp), stdio: "ignore",
+    });
+    const exited = once(child, "exit");
+    t.after(() => {
+      child.kill("SIGKILL");
+      writeFileSync(join(cwd, "reader-release"), "");
+    });
+    const ready = join(cwd, "reader-ready");
+    const deadline = Date.now() + 4000;
+    while ((!existsSync(ready) || !readFileSync(ready, "utf8")) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(existsSync(ready), "reader started");
+    const input = readFileSync(ready, "utf8");
+    if (command === "check") assert.ok(existsSync(input), "staged copy exists before SIGTERM");
+    child.kill("SIGTERM");
+    assert.deepEqual(await exited, [null, "SIGTERM"]);
+    assert.deepEqual(readdirSync(temp), []);
+  });
+}
