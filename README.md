@@ -42,6 +42,11 @@ Exit codes: `0` done, `1` some file failed or kept metadata, `2` nothing was don
 Metadata, not the fields a file needs to be decoded or drawn, such as its size,
 palette, transparency or animation settings.
 
+In videos this includes the XMP packet that editing tools write (location
+included), chapter titles, attached files and cover art. Attached files and
+pictures are listed by name and type but not opened. `clean` always removes all
+of them, whatever `--keep` or `--remove` say.
+
 A video can also carry data tracks, such as the GPS telemetry of action cameras
 and phones. `read` lists each one as `data track (stream N)` without decoding
 it, and `clean` always removes them, whatever `--keep` or `--remove` say. A
@@ -54,8 +59,8 @@ timecode track shows up as its `timecode` field.
 
 ## Requirements
 
-Node 18.11 or newer. Images work out of the box (Linux and macOS need Perl,
-which they normally ship).
+Node 18.11 or newer. Images work out of the box. Linux and macOS need Perl,
+which they normally ship, for images and videos.
 
 Videos use the `ffmpeg` on your system. If there is none, the first video
 downloads it once (about 60 MB, from

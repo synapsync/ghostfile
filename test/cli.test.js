@@ -242,6 +242,120 @@ test("video: a timecode track is shown as its timecode only", { skip: !hasFfmpeg
   assert.ok(!keys(video).some((key) => key.startsWith("data track")));
 });
 
+function makePlainVideo(path, ...extra) {
+  ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x64:rate=5", ...extra, "-t", "1", "-c:v", "mpeg4", path);
+}
+
+/** Two chapters, the first one named; returns the video's path. */
+function makeChapterVideo(folder, extension) {
+  const chapters = join(folder, "chapters.txt");
+  writeFileSync(chapters, [
+    ";FFMETADATA1",
+    "[CHAPTER]", "TIMEBASE=1/1000", "START=0", "END=500", "title=Home 12 Oak Street",
+    "[CHAPTER]", "TIMEBASE=1/1000", "START=500", "END=1000", "",
+  ].join("\n"));
+  const video = join(folder, `chapters.${extension}`);
+  ffmpeg(
+    "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5", "-i", chapters, "-map", "0",
+    "-map_chapters", "1", "-t", "1", "-c:v", "mpeg4", video,
+  );
+  return video;
+}
+
+const fields = (file) => Object.fromEntries(read(file).fields.map((field) => [field.key, field.value]));
+const cleanCopy = (file) => file.replace(/(\.\w+)$/, "-clean$1");
+
+test("video: XMP is reported, with its location, and removed", { skip: !hasFfmpeg }, async () => {
+  for (const extension of ["mp4", "mov"]) {
+    const video = join(scratch(), `xmp.${extension}`);
+    makePlainVideo(video);
+    await exiftool([
+      "-overwrite_original", "-XMP:GPSLatitude=40.7", "-XMP:GPSLongitude=-74", "-XMP:Creator=Ana", video,
+    ]);
+
+    const found = read(video);
+    assert.deepEqual(found.location, { latitude: 40.7, longitude: -74 });
+    const category = Object.fromEntries(found.fields.map((field) => [field.key, field.category]));
+    assert.equal(category.GPSLatitude, "location");
+    assert.equal(category.Creator, "author");
+
+    assert.equal(ghostfile("clean", video).status, 0);
+    assert.deepEqual(keys(cleanCopy(video)), []);
+
+    // XMP cannot be kept in part: what is kept by category is still listed as removed.
+    for (const selection of [["--remove", "location"], ["--keep", "author,location"]]) {
+      const result = ghostfile("clean", video, ...selection, "--force", "--json");
+      assert.equal(result.status, 0, result.stdout);
+      const [{ removedFields, residual }] = JSON.parse(result.stdout);
+      assert.deepEqual(residual, []);
+      assert.ok(["GPSLatitude", "Creator"].every((key) => removedFields.some((field) => field.key === key)));
+      assert.deepEqual(keys(cleanCopy(video)), []);
+    }
+  }
+});
+
+test("video: an XMP packet that cannot be decoded is still reported", { skip: !hasFfmpeg }, async () => {
+  const video = join(scratch(), "broken.mp4");
+  makePlainVideo(video);
+  await exiftool(["-overwrite_original", "-XMP:GPSLatitude=40.7", video]);
+  const bytes = readFileSync(video);
+  const start = bytes.indexOf("<x:xmpmeta");
+  const end = bytes.indexOf("</x:xmpmeta>");
+  assert.ok(start > 0 && end > start);
+  bytes.fill(1, start, end);
+  writeFileSync(video, bytes);
+
+  assert.ok(keys(video).includes("XMP"));
+  assert.equal(ghostfile("clean", video).status, 0);
+  assert.deepEqual(keys(cleanCopy(video)), []);
+});
+
+test("video: chapters are listed as chapters and removed", { skip: !hasFfmpeg }, () => {
+  for (const extension of ["mp4", "mov", "mkv"]) {
+    const video = makeChapterVideo(scratch(), extension);
+    const found = fields(video);
+    assert.equal(found["chapter 1"], "Home 12 Oak Street", extension);
+    assert.equal(found["chapter 2"], "(untitled chapter marker)", extension);
+    assert.ok(!keys(video).some((key) => key.startsWith("data track")), extension);
+
+    const result = ghostfile("clean", video, "--remove", "location", "--json");
+    assert.equal(result.status, 0, result.stdout);
+    assert.ok(JSON.parse(result.stdout)[0].removedFields.some(({ key }) => key === "chapter 1"));
+    assert.ok(!keys(cleanCopy(video)).some((key) => key.startsWith("chapter")), extension);
+  }
+});
+
+test("video: attachments and cover art are listed and removed", { skip: !hasFfmpeg }, () => {
+  const folder = scratch();
+  const plain = join(folder, "plain.mp4");
+  makePlainVideo(plain);
+  const cover = join(folder, "cover.jpg");
+  writeFileSync(cover, PIXEL);
+  const notes = join(folder, "notes.txt");
+  writeFileSync(notes, "home");
+  const mkv = join(folder, "attached.mkv");
+  ffmpeg(
+    "-i", plain, "-c", "copy", "-attach", cover, "-metadata:s:t:0", "mimetype=image/jpeg",
+    "-attach", notes, "-metadata:s:t:1", "mimetype=text/plain", mkv,
+  );
+  const mp4 = join(folder, "covered.mp4");
+  ffmpeg("-i", plain, "-i", cover, "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic", mp4);
+
+  assert.match(fields(mkv)["cover art (stream 1)"], /^cover\.jpg \(image\/jpeg/);
+  assert.match(fields(mkv)["attachment (stream 2)"], /^notes\.txt \(text\/plain/);
+  assert.ok("cover art (stream 1)" in fields(mp4));
+
+  for (const video of [mkv, mp4]) {
+    const result = ghostfile("clean", video, "--remove", "location", "--json");
+    assert.equal(result.status, 0, result.stdout);
+    const [{ removedFields }] = JSON.parse(result.stdout);
+    assert.ok(removedFields.some(({ key }) => key.startsWith("cover art")));
+    assert.ok(!keys(cleanCopy(video)).some((key) => /^(cover art|attachment)/.test(key)));
+    assert.equal(ghostfile("clean", video, "--force").status, 0);
+    assert.deepEqual(keys(cleanCopy(video)).filter((key) => !key.startsWith("DURATION")), []);
+  }
+});
+
 test("usage errors exit with 2", () => {
   assert.equal(ghostfile("clean", "/does/not/exist.jpg").status, 2);
   assert.equal(ghostfile("clean", "x", "--keep", "author", "--remove", "dates").status, 2);
