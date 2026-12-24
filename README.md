@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/synapsync/ghostfile/main/assets/banner.jpg" alt="Ghostfile" width="800">
+</p>
+
 # ghostfile
 
 [![npm](https://img.shields.io/npm/v/ghostfile)](https://www.npmjs.com/package/ghostfile)
