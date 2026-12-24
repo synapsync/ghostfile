@@ -341,8 +341,9 @@ test("video: attachments and cover art are listed and removed", { skip: !hasFfmp
   const mp4 = join(folder, "covered.mp4");
   ffmpeg("-i", plain, "-i", cover, "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic", mp4);
 
-  assert.match(fields(mkv)["cover art (stream 1)"], /^cover\.jpg \(image\/jpeg/);
-  assert.match(fields(mkv)["attachment (stream 2)"], /^notes\.txt \(text\/plain/);
+  // On Windows ffmpeg stores the whole path as the name, so it is shown whole.
+  assert.match(fields(mkv)["cover art (stream 1)"], /(^|\\)cover\.jpg \(image\/jpeg/);
+  assert.match(fields(mkv)["attachment (stream 2)"], /(^|\\)notes\.txt \(text\/plain/);
   assert.ok("cover art (stream 1)" in fields(mp4));
 
   for (const video of [mkv, mp4]) {
