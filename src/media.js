@@ -285,42 +285,79 @@ export async function residual(path, kind, remove) {
   return Object.keys(left).filter((key) => alwaysDropped(left, key) || remove.has(classifyKey(key)));
 }
 
-// Match failures of the image structure or its metadata reader. Warnings about
-// optional parts (maker notes, color profiles and trailers) can accompany a
-// readable image. ExifTool also reports missing recommended tags under -validate.
+// ExifTool continues reading these containers after reporting the warning.
+const IMAGE_HARMLESS = [
+  // PNG.pm reads the text/EXIF chunks; the warning is about other readers.
+  /^Text\/EXIF chunk\(s\) found after PNG IDAT \(may be ignored by some readers\)$/,
+  // Samsung.pm backs up past stray Gallery bytes and resumes parsing the trailer.
+  /^Trailer likely corrupted by Samsung Gallery$/,
+  // MakerNotes.pm applies this base correction before reading the directory.
+  /^Adjusted [\w-]+ base by [+-]?\d+$/,
+];
+
+// Validation also checks conventions. Only damage to the file or a metadata
+// container is grounds for rejecting a warning seen exclusively in this pass.
 const IMAGE_DAMAGE = [
-  /^(?:JPEG format error|Missing JPEG (?:SOI|SOS|EOI)|Missing PNG IEND|Bad CRC for \w+ chunk)\b/i,
+  /^(?:JPEG format error|Missing JPEG (?:SOI|SOS|EOI)|Missing PNG IEND)\b/i,
+  /^Bad CRC for /i, // PNG.pm can print a blank name for a damaged chunk type.
   /^(?:Truncated (?:PNG|MNG|JNG) (?:image|\w+ chunk)|Corrupted (?:PNG|MNG|JNG) image|Invalid (?:PNG|MNG|JNG) chunk size)\b/i,
   /^(?:Truncated data|(?:PNG|MNG|JNG) image did not start with|Invalid (?:IHDR|PLTE|IDAT|IEND) chunk)\b/i,
-  /^(?:Seek error|Error seeking (?:in file|to end of file)|Error reading RIFF file|Invalid chunk length)\b/i,
-  /^(?:Bad (?:IFD0|ExifIFD|GPS) directory|Short directory size for (?:IFD0|ExifIFD|GPS)|Invalid offset for (?:IFD0|ExifIFD|GPS))\b/i,
+  /^(?:Seek error|Error seeking (?:in file|to end of file)|Error reading RIFF file|Invalid chunk length|Incorrect RIFF chunk size)\b/i,
+  /^(?:Bad [\w-]+ directory|Short directory size for |Invalid offset for |Bad format \(\d+\) for [\w-]+ entry \d+)\b/i,
   /^IFD0:(?:StripOffsets|TileOffsets)(?:\+\w+)? (?:is|runs) past end of file\b/i,
   /^(?:Invalid (?:atom|extended) size|Truncated atom header|Truncated '[^']+' data)\b/i,
 ];
 
-function imageProblem(note) {
-  const message = note.replace(/^\[minor\]\s*/i, "");
-  return IMAGE_DAMAGE.some((pattern) => pattern.test(message));
+const matches = (patterns, message) => patterns.some((pattern) => pattern.test(message));
+
+const imageNote = (note) => String(note).trim()
+  .replace(/^Warning:\s*/i, "").replace(/^\[minor\]\s*/i, "").replace(/ \[x\d+\]$/, "");
+
+function imageWarnings(data, stderr) {
+  return [
+    ...Object.entries(data).filter(([key]) => /(?:^|:)Warning$/.test(key)).flatMap(([, value]) => value),
+    ...stderr.split(/\r?\n/).filter((line) => line.trim()),
+  ].map(imageNote);
 }
 
-const asList = (value) => (value === undefined ? [] : [value].flat().map(String));
+const TIMECODE_CODEC_NOTES = [
+  // Match the stream index, then verify the actual timecode track. FLV can
+  // report the same warning for a data stream built from damaged metadata.
+  /^Unsupported codec with id \d+ for input stream (\d+)$/,
+  /^Could not find codec parameters for stream (\d+) \(Data: [^()]*\)(?:: (?:unknown codec|unspecified size))?$/,
+];
 
-// At warning level, look for an actual read failure or damage to the container.
-// A codec or a probing limitation alone says nothing about container integrity.
+const VIDEO_HARMLESS = [
+  // These warnings concern presentation or estimates, after container parsing.
+  /^deprecated pixel format used(?:, make sure you did set range correctly)?$/,
+  /^Estimating duration from bitrate, this may be inaccurate$/,
+  /^Using non-standard frame rate \d+\/\d+$/,
+  /^(?:Stream #\d+: )?not enough frames to estimate rate; consider increasing probesize$/,
+];
+
 const VIDEO_DAMAGE = [
   /^(?:stream \d+, offset \S+: )?partial file\b/i,
   /^(?:file ended prematurely|unexpected end of file|premature end of file|packet corrupt|corrupt(?:ed)? (?:file|packet|header)|truncated (?:file|packet|header|atom)|moov atom not found)\b/i,
   /^(?:error reading (?:header|packet|file)|(?:could not|failed to) read (?:the )?(?:header|packet|atom|file)|read error|input\/output error)\b/i,
   /^(?:invalid (?:atom size|EBML (?:header|number))|EBML header parsing failed|element at .* exceeds containing master element)\b/i,
+  /^(?:Read FLV header error,|UDTA parsing failed retrying raw$)/,
 ];
 
-function videoProblem(line) {
-  const prefixes = line.match(/^(?:\s*\[[^\]]*\])*/)[0];
-  if (/\[(?:fatal|panic|error)\]/i.test(prefixes)) return true;
-  if (/\[(?:info|verbose|debug|trace)\]/i.test(prefixes)) return false;
-  const message = line.slice(prefixes.length).trimStart();
-  return VIDEO_DAMAGE.some((pattern) => pattern.test(message));
+function videoProblem(line, streams) {
+  if (!line.trim()) return;
+  const [, level, message] = /^(?:\[[^\]]+ @ 0x[\da-f]+\]\s*)?(?:\[(\w+)\]\s*)?([\s\S]*)$/i.exec(line.trim());
+  if (/^(?:info|verbose|debug|trace)$/.test(level)) return;
+  if (matches(VIDEO_DAMAGE, message)) return DAMAGED;
+  if (level && level !== "warning") return INCOMPLETE;
+  if (matches(VIDEO_HARMLESS, message)) return;
+  const streamIndex = TIMECODE_CODEC_NOTES.map((pattern) => pattern.exec(message)?.[1]).find(Boolean);
+  if (streamIndex !== undefined && streams.some((stream) =>
+    stream.index === Number(streamIndex) && stream.codec_type === "data" && stream.codec_tag_string === "tmcd")) return;
+  return INCOMPLETE;
 }
+
+const DAMAGED = "the file is damaged or incomplete";
+const INCOMPLETE = "the file could not be fully inspected";
 
 /**
  * Count the metadata of a file without writing anything or downloading tools.
@@ -329,12 +366,13 @@ function videoProblem(line) {
  */
 export async function inspectFile(path, kind) {
   const unreadable = "the file could not be read";
-  const malformed = "the file is malformed or truncated";
   if (kind === "image") {
     // Validation can discover additional tags. Keep the normal read and the
-    // validation separate, sharing a process. Family 4 preserves duplicate warnings.
+    // validation separate, sharing a process. Family 4 preserves duplicate warnings
+    // while the primary (unprefixed or colon-prefixed) fields still match read.
     const { stdout, stderr, code } = await exiftoolCapture([
-      "-j", "-echo3", "ghostfile-validation ${status}", "-execute",
+      "-j", "-a", "-G4", "-echo3", "ghostfile-validation ${status}",
+      "-echo4", "ghostfile-validation", "-execute",
       "-j", "-a", "-G4", "-validate", "-Warning", "-Error",
       "-common_args", "-charset", "filename=utf8", path,
     ]);
@@ -347,22 +385,25 @@ export async function inspectFile(path, kind) {
     } catch {
       throw new Error(unreadable);
     }
-    if (!data || !validation || readCode !== "0" || data.Error !== undefined || /^Error:/im.test(stderr)) {
+    const stderrParts = stderr.split(/^ghostfile-validation\r?$/m);
+    const validationStderr = stderrParts.length > 1 ? stderrParts.pop() : "";
+    const readStderr = stderrParts.join("\n");
+    const hasError = (output) => Object.keys(output).some((key) => /(?:^|:)Error$/.test(key));
+    if (!data || !validation || readCode !== "0" || hasError(data) || hasError(validation) || /^Error:/im.test(stderr)) {
       throw new Error(unreadable);
     }
-    const warnings = asList(data.Warning);
-    for (const [name, value] of Object.entries(validation)) {
-      if (/(?:^|:)Error$/.test(name)) throw new Error(unreadable);
-      if (/(?:^|:)Warning$/.test(name)) warnings.push(...asList(value));
+    const readWarnings = imageWarnings(data, readStderr);
+    const validationWarnings = imageWarnings(validation, validationStderr);
+    if ([...readWarnings, ...validationWarnings].some((message) => matches(IMAGE_DAMAGE, message))) {
+      throw new Error(DAMAGED);
     }
-    if (warnings.some(imageProblem)) {
-      throw new Error(malformed);
-    }
+    if (readWarnings.some((message) => !matches(IMAGE_HARMLESS, message))) throw new Error(INCOMPLETE);
     // Some ExifTool versions use exit 1 for validation warnings.
-    if (code !== 0 && !(code === 1 && warnings.length)) throw new Error(unreadable);
-    if (!/^image\//.test(String(data.MIMEType))) throw new Error("not a valid image");
-    const { Warning, ...fields } = data;
-    return Object.fromEntries(Object.entries(fields).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+    if (code !== 0 && !(code === 1 && validationWarnings.length)) throw new Error(unreadable);
+    if (!/^image\//.test(String(data[":MIMEType"] ?? data.MIMEType))) throw new Error("not a valid image");
+    return Object.fromEntries(Object.entries(data)
+      .map(([key, value]) => [key.replace(/^:/, ""), value])
+      .filter(([key]) => !key.includes(":") && key !== "Warning" && !STRUCTURAL_IMAGE.has(key)));
   }
 
   const { stdout, stderr, code } = await ffprobeCapture(path);
@@ -373,7 +414,9 @@ export async function inspectFile(path, kind) {
   } catch {
     throw new Error(unreadable);
   }
-  if (stderr.split("\n").some(videoProblem)) throw new Error(malformed);
+  const problems = stderr.split("\n").map((line) => videoProblem(line, data?.streams ?? []));
+  if (problems.includes(DAMAGED)) throw new Error(DAMAGED);
+  if (problems.includes(INCOMPLETE)) throw new Error(INCOMPLETE);
   if (!data?.format || (data.streams ?? []).length === 0) throw new Error("no readable streams found");
   return videoMetadata(data, {});
 }

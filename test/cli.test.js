@@ -534,6 +534,42 @@ test("check: MOV with a timecode track is readable", { skip: !hasFfmpeg }, () =>
   assert.equal(result.status, 0);
 });
 
+test("check: FLV with a corrupt first PreviousTagSize fails", { skip: !hasFfmpeg }, () => {
+  const video = join(scratch(), "header.flv");
+  ffmpeg("-f", "lavfi", "-i", "testsrc2=size=32x32:rate=5", "-t", "1", "-c:v", "flv", video);
+  const bytes = readFileSync(video);
+  assert.equal(bytes.readUInt32BE(9), 0);
+  bytes[12] ^= 1;
+  writeFileSync(video, bytes);
+  const result = check(video, "--categories", "location");
+  assert.equal(result.out[0].error, "the file is damaged or incomplete");
+  assert.equal(result.status, 1);
+});
+
+test("check: FLV with a damaged onMetaData header is not a timecode stream", { skip: !hasFfmpeg }, () => {
+  const video = join(scratch(), "metadata.flv");
+  ffmpeg("-f", "lavfi", "-i", "testsrc2=size=32x32:rate=5", "-t", "1", "-c:v", "flv",
+    "-metadata", "location=+40.7-074.0/", video);
+  const bytes = readFileSync(video);
+  const offset = bytes.indexOf("onMetaData");
+  assert.ok(offset >= 0);
+  bytes.fill(0, offset, offset + "onMetaData".length);
+  writeFileSync(video, bytes);
+  const result = check(video, "--categories", "location");
+  assert.equal(result.out[0].error, "the file could not be fully inspected");
+  assert.equal(result.status, 1);
+});
+
+test("check: MOV cut by five bytes fails on a partial UDTA atom", { skip: !hasFfmpeg }, () => {
+  const video = join(scratch(), "partial-udta.mov");
+  ffmpeg("-f", "lavfi", "-i", "testsrc2=size=32x32:rate=10", "-t", "1", "-c:v", "mpeg4",
+    "-metadata", "title=fixture", video);
+  writeFileSync(video, readFileSync(video).subarray(0, -5));
+  const result = check(video, "--categories", "location");
+  assert.equal(result.out[0].error, "the file is damaged or incomplete");
+  assert.equal(result.status, 1);
+});
+
 test("check: help lists the command", () => {
   const help = ghostfile("--help").stdout;
   assert.match(help, /ghostfile check/);
@@ -715,6 +751,34 @@ test("check: JPEG without EOI is an error despite readable fields", () => {
   assert.equal(check(photo).out[0].status, "error");
 });
 
+test("check: JPEG with a bad GPS pointer format fails", async () => {
+  const photo = join(scratch(), "bad-gps.jpg");
+  await makePhoto(photo);
+  const image = readFileSync(photo);
+  const tiff = image.indexOf("Exif\0\0") + 6;
+  // ExifTool writes big-endian EXIF by default. Locate IFD0's GPS pointer entry.
+  assert.equal(image.toString("ascii", tiff, tiff + 2), "MM");
+  const ifd = tiff + image.readUInt32BE(tiff + 4);
+  const count = image.readUInt16BE(ifd);
+  const entries = Array.from({ length: count }, (_, index) => ifd + 2 + 12 * index);
+  const pointer = entries.find((offset) => image.readUInt16BE(offset) === 0x8825);
+  assert.ok(pointer, "GPS pointer");
+  assert.equal(image.readUInt16BE(pointer + 2), 4);
+  image.writeUInt16BE(255, pointer + 2);
+  writeFileSync(photo, image);
+  const result = check(photo, "--categories", "location");
+  assert.equal(result.out[0].error, "the file is damaged or incomplete");
+  assert.equal(result.status, 1);
+});
+
+test("check: WebP with only its RIFF header fails validation", () => {
+  const photo = join(scratch(), "header.webp");
+  writeFileSync(photo, Buffer.from("524946469a00000057454250", "hex")); // Declares 162 bytes, has 12.
+  const result = check(photo);
+  assert.equal(result.out[0].error, "the file is damaged or incomplete");
+  assert.equal(result.status, 1);
+});
+
 test("check: PNG with a wrong IHDR CRC is an error", () => {
   const dir = scratch();
   const photo = join(dir, "wrong-crc.png");
@@ -722,6 +786,20 @@ test("check: PNG with a wrong IHDR CRC is an error", () => {
   png[29] ^= 1; // First byte of the IHDR CRC.
   writeFileSync(photo, png);
   assert.equal(check(photo).out[0].status, "error");
+});
+
+test("check: PNG with a bad CRC and an unreadable chunk name fails", async () => {
+  const photo = join(scratch(), "unnamed-chunk.png");
+  writeFileSync(photo, readFileSync(new URL("../assets/icon.png", import.meta.url)));
+  await exiftool(["-overwrite_original", "-GPSLatitude=40.7", "-GPSLatitudeRef=N", photo]);
+  const png = readFileSync(photo);
+  const offset = png.indexOf("eXIf");
+  assert.ok(offset >= 0);
+  png.fill(0, offset, offset + 4);
+  writeFileSync(photo, png);
+  const result = check(photo, "--categories", "location");
+  assert.equal(result.out[0].error, "the file is damaged or incomplete");
+  assert.equal(result.status, 1);
 });
 
 test("check: valid JPEG with EXIF conformance warnings keeps the read fields", async () => {
@@ -879,6 +957,26 @@ function fakeReader(name, source) {
   return { cwd, env, nodeArgs };
 }
 
+test("check: an unknown normal ExifTool warning fails even after a harmless warning", {
+  skip: process.platform === "win32",
+}, () => {
+  const secret = "PRIVATE-caption-7b51";
+  const { cwd, env, nodeArgs } = fakeReader("exiftool", `
+    const data = { MIMEType: "image/jpeg", Warning: "Trailer likely corrupted by Samsung Gallery" };
+    if (process.argv.slice(0, process.argv.indexOf("-execute")).includes("-G4")) data["Copy1:Warning"] = "[minor] Unexpected reader diagnostic ${secret}";
+    console.log(JSON.stringify([data]));
+    console.log("ghostfile-validation 0");
+    console.log(JSON.stringify([{ ":Validate": "OK" }]));
+  `);
+  writeFileSync(join(cwd, "private.jpg"), "");
+  const result = spawnSync(process.execPath, [...nodeArgs, bin, "check", "private.jpg", "--json"], {
+    cwd, env, encoding: "utf8",
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.equal(JSON.parse(result.stdout)[0].error, "the file could not be fully inspected");
+  assert.doesNotMatch(result.stdout + result.stderr, new RegExp(secret));
+});
+
 for (const kind of ["Warning", "Error", "stderr"]) {
   test(`check: reader ${kind} never exposes a diagnostic value`, { skip: process.platform === "win32" }, () => {
     const secret = "PRIVATE-caption-7b51";
@@ -941,6 +1039,7 @@ for (const [diagnostic, status] of [
   ["[mov @ 0x123] [warning] Could not find codec parameters for stream 1 (Data: none)", "clean"],
   ["[mov @ 0x123] [warning] Estimating duration from bitrate, this may be inaccurate", "clean"],
   ["[mov @ 0x123] [warning] not enough frames to estimate rate; consider increasing probesize", "clean"],
+  ["[mov @ 0x123] [warning] Unrecognized metadata reader diagnostic", "error"],
   ["[mov @ 0x123] [warning] Packet corrupt (stream = 0, dts = 25600)", "error"],
   ["[matroska @ 0x123] [warning] File ended prematurely", "error"],
   ["[matroska @ 0x123] [warning] Error reading header", "error"],
@@ -949,7 +1048,7 @@ for (const [diagnostic, status] of [
   test(`check: video diagnostic ${diagnostic} is ${status}`, { skip: process.platform === "win32" }, () => {
     const { cwd, env } = fakeReader("ffprobe", `
       if (!process.argv.includes("-version")) {
-        console.log(JSON.stringify({ format: {}, streams: [{}] }));
+        console.log(JSON.stringify({ format: {}, streams: [{ index: 1, codec_type: "data", codec_tag_string: "tmcd" }] }));
         console.error(${JSON.stringify(diagnostic)});
       }
     `);
