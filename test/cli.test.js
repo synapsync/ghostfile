@@ -1314,3 +1314,18 @@ test("check: a field whose only copy is a duplicate is still listed", async () =
   assert.ok(keys(photo).includes("GPSAltitude"));
   sameAsRead(photo);
 });
+
+const hasHeifEnc = spawnSync("heif-enc", ["--version"]).status === 0;
+
+test("check: a HEIC with a colour description passes once cleaned", { skip: !hasHeifEnc }, async () => {
+  const folder = scratch();
+  const source = join(folder, "pixel.jpg");
+  writeFileSync(source, PIXEL);
+  const photo = join(folder, "photo.heic");
+  execFileSync("heif-enc", [source, "-o", photo], { stdio: "ignore" });
+  await exiftool(["-overwrite_original", "-Artist=Ana", photo]);
+
+  assert.equal(check(photo).status, 1);
+  assert.equal(ghostfile("clean", photo).status, 0);
+  assert.equal(check(cleanCopy(photo)).status, 0, JSON.stringify(check(cleanCopy(photo)).out));
+});
