@@ -4,7 +4,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import { parseArgs } from "node:util";
 
 import { CATEGORIES, classifyKey, parseCategories } from "./categories.js";
-import { alwaysDropped, cleanFile, inspectFile, kindOf, locationOf, readMetadata, residual } from "./media.js";
+import { alwaysDropped, cleanFile, inspectFile, isOpaque, kindOf, locationOf, readMetadata, residual } from "./media.js";
 import { insideWorktree, stagedFiles, withStagedCopy } from "./staged.js";
 import { MissingTool } from "./tools.js";
 
@@ -33,6 +33,7 @@ Options for check
   --categories <list>     Count only these categories. By default, use the nearest .ghostfile.json
                           in the working directory or its ancestors, else all categories.
                           Policy example: {"categories": ["location", "dates"]}
+                          Attachments, cover art and undecodable XMP always count.
                           Check keeps metadata values private and downloads no tools.
                           Check reads metadata without decoding video frames. A video
                           cut off in a way ffprobe does not report can pass.
@@ -262,7 +263,7 @@ async function check(items, counted, json) {
         : await inspectFile(path, kindOf(path));
       const fields = Object.keys(metadata)
         .map((key) => ({ key, category: classifyKey(key) }))
-        .filter(({ category }) => counted.has(category));
+        .filter(({ key, category }) => counted.has(category) || isOpaque(metadata, key));
       results.push({ file: path, status: fields.length ? "dirty" : "clean", fields });
     } catch (error) {
       results.push({ file: path, status: "error", error: error.message || "the file could not be checked" });

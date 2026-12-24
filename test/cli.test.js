@@ -1188,7 +1188,8 @@ for (const [diagnostic, status, codecType = "data", tag = "tmcd", error] of [
         console.error(${JSON.stringify(diagnostic)});
       }
     `);
-    writeFileSync(join(cwd, "clip.mp4"), "");
+    // A bare MP4 header: exiftool is real here and refuses an empty file.
+    writeFileSync(join(cwd, "clip.mp4"), Buffer.from("\0\0\0\x14ftypisom\0\0\x02\0isom", "latin1"));
     const result = spawnSync(process.execPath, [bin, "check", "clip.mp4", "--json"], { cwd, env, encoding: "utf8" });
     assert.equal(JSON.parse(result.stdout)[0].status, status);
     assert.equal(result.status, status === "error" ? 1 : 0);
@@ -1234,3 +1235,82 @@ for (const command of ["read", "clean", "check"]) {
     assert.deepEqual(readdirSync(temp), []);
   });
 }
+
+const sameAsRead = (file) => {
+  const result = check(file);
+  assert.equal(result.out[0].status, "dirty", result.stdout ?? JSON.stringify(result.out));
+  assert.deepEqual(result.out[0].fields.map(({ key }) => key).sort(), keys(file).sort(), file);
+};
+
+test("check: XMP and chapters count like any field read shows", { skip: !hasFfmpeg }, async () => {
+  for (const extension of ["mp4", "mov", "mkv"]) {
+    const chaptered = makeChapterVideo(scratch(), extension);
+    sameAsRead(chaptered);
+    assert.equal(check(chaptered, "--categories", "location").status, 0, extension);
+  }
+
+  const video = join(scratch(), "xmp.mp4");
+  makePlainVideo(video);
+  await exiftool(["-overwrite_original", "-XMP:GPSLatitude=40.7", "-XMP:GPSLongitude=-74", video]);
+  sameAsRead(video);
+  assert.equal(check(video, "--categories", "location").status, 1);
+  assert.equal(ghostfile("clean", video).status, 0);
+  assert.equal(check(cleanCopy(video)).status, 0);
+});
+
+test("check: attachments, cover art and broken XMP count under any selection", { skip: !hasFfmpeg }, async () => {
+  const folder = scratch();
+  const plain = join(folder, "plain.mp4");
+  makePlainVideo(plain);
+  const cover = join(folder, "cover.jpg");
+  writeFileSync(cover, PIXEL);
+  const notes = join(folder, "notes.txt");
+  writeFileSync(notes, "home");
+  const mkv = join(folder, "attached.mkv");
+  ffmpeg("-i", plain, "-c", "copy", "-attach", notes, "-metadata:s:t:0", "mimetype=text/plain", mkv);
+  // ffprobe warns "stream 0, timescale not set" for this valid file.
+  const mp4 = join(folder, "covered.mp4");
+  ffmpeg("-i", plain, "-i", cover, "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:1", "attached_pic", mp4);
+  const broken = join(folder, "broken.mp4");
+  makePlainVideo(broken);
+  await exiftool(["-overwrite_original", "-XMP:GPSLatitude=40.7", broken]);
+  const bytes = readFileSync(broken);
+  bytes.fill(1, bytes.indexOf("<x:xmpmeta"), bytes.indexOf("</x:xmpmeta>"));
+  writeFileSync(broken, bytes);
+
+  for (const video of [mkv, mp4, broken]) {
+    sameAsRead(video);
+    const result = check(video, "--categories", "location");
+    assert.equal(result.out[0].status, "dirty", video);
+    assert.equal(result.out[0].fields.length, 1, video);
+    assert.equal(ghostfile("clean", video).status, 0);
+    assert.equal(check(cleanCopy(video)).status, 0, video);
+  }
+});
+
+test("check: a stale IPTC digest is not an error", async () => {
+  const photo = join(scratch(), "iptc.jpg");
+  writeFileSync(photo, PIXEL);
+  await exiftool(["-overwrite_original", "-IPTC:Credit=Me", "-Photoshop:IPTCDigest=new", photo]);
+  await exiftool(["-overwrite_original", "-IPTC:Keywords=trip", photo]);
+
+  assert.equal(check(photo, "--categories", "location").status, 0);
+  sameAsRead(photo);
+  assert.ok(!keys(photo).includes("Warning"));
+});
+
+test("check: a field whose only copy is a duplicate is still listed", async () => {
+  const photo = join(scratch(), "altitude.jpg");
+  writeFileSync(photo, PIXEL);
+  await exiftool(["-overwrite_original", "-GPSAltitude=1234.5", "-GPSAltitudeRef#=0", photo]);
+  // An altitude of 0/0: exiftool lists it, under -a, only as a second copy.
+  const bytes = readFileSync(photo);
+  const rational = Buffer.from([0, 0, 0x09, 0xa5, 0, 0, 0, 2]);
+  const offset = bytes.indexOf(rational);
+  assert.ok(offset > 0);
+  bytes.fill(0, offset, offset + rational.length);
+  writeFileSync(photo, bytes);
+
+  assert.ok(keys(photo).includes("GPSAltitude"));
+  sameAsRead(photo);
+});

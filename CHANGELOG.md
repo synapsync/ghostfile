@@ -13,6 +13,9 @@ Releases after 0.1.1 are listed in
   `clean` removes
 - `read` shows the XMP in videos (including GPS location), chapter titles,
   attached files and cover art, which `clean` removes
+- New `check` command: a pass/fail privacy check of files or of what is staged
+  in Git, counting the same fields `read` shows
+- `read` no longer lists ExifTool's own warnings as image fields
 - `clean` removes the camera, author and software tags that stayed in TIFF files
 
 ## 0.1.1

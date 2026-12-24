@@ -76,8 +76,14 @@ without decoding frames. A video cut off in a way ffprobe does not report can pa
 
 ## Exit codes
 
-Reader warnings fail the check unless known to leave metadata inspection complete, and validation-only image warnings fail only when they indicate structural damage.
-Video data tracks other than timecode fail `check` regardless of category filters. `ghostfile clean` removes them.
+`check` counts the same fields `read` shows. Attachments, cover art and an XMP packet
+that cannot be decoded count whatever the category selection, because their content is
+not read. Video data tracks other than timecode and chapter titles are an error,
+also whatever the selection. `ghostfile clean` removes all of these.
+
+Reader warnings fail the check unless known to leave metadata inspection complete.
+Validation-only image warnings are errors when they indicate structural damage, or when
+they name a GPS or ExifIFD directory from which no field could be read.
 
 For `check`, exit 0 means every file is clean. With nothing eligible staged it
 returns `[]` and exits 0. Exit 1 means metadata was found or a file could not be read,

@@ -96,7 +96,7 @@ export const ffprobeCapture = async (path) => {
   }
   return capture(
     command,
-    ["-v", "level+warning", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", path],
+    ["-v", "level+warning", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path],
     "ffprobe could not run.",
   );
 };

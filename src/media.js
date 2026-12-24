@@ -97,9 +97,17 @@ function exiftoolFacts(tags) {
 const DROPPED = Symbol("dropped");
 export const alwaysDropped = (metadata, key) => Boolean(metadata[DROPPED]?.has(key));
 
+// Keys of the fields whose content was not read, so no category filter can
+// rule them out: check counts them whatever was selected.
+const OPAQUE = Symbol("opaque");
+export const isOpaque = (metadata, key) => Boolean(metadata[OPAQUE]?.has(key));
+
+const isDataTrackKey = (key) => /^data track \(stream \d+\)$/.test(key);
+
 function videoMetadata(data, exiftoolTags) {
   const found = {};
   const dropped = new Set();
+  const opaque = new Set();
   const drop = (key, value) => {
     found[key] = value;
     dropped.add(key);
@@ -108,7 +116,11 @@ function videoMetadata(data, exiftoolTags) {
     if (isVideoMetadata(key, value)) found[key] = value;
   }
   const { xmp, chapterTracks } = exiftoolFacts(exiftoolTags);
-  for (const [name, value] of Object.entries(xmp)) drop(name in found ? `XMP:${name}` : name, value);
+  for (const [name, value] of Object.entries(xmp)) {
+    const key = name in found ? `XMP:${name}` : name;
+    drop(key, value);
+    if (name === "XMP") opaque.add(key); // the packet that did not decode
+  }
 
   const chapters = data.chapters ?? [];
   chapters.forEach(({ tags = {} }, index) => {
@@ -126,6 +138,7 @@ function videoMetadata(data, exiftoolTags) {
     if (attachment) {
       const label = stream.codec_type === "attachment" ? "attachment" : "cover art";
       drop(`${label} ${suffix}`, describeAttachment(stream));
+      opaque.add(`${label} ${suffix}`);
     } else if (isDataTrack(stream) && !(chapters.length && isChapterTrack(stream, chapterTracks))) {
       drop(`data track ${suffix}`, describeDataTrack(stream));
     }
@@ -135,7 +148,7 @@ function videoMetadata(data, exiftoolTags) {
       if (isVideoMetadata(key, value)) found[`${key} ${suffix}`] = value;
     }
   }
-  return Object.defineProperty(found, DROPPED, { value: dropped });
+  return Object.defineProperties(found, { [DROPPED]: { value: dropped }, [OPAQUE]: { value: opaque } });
 }
 
 async function readImage(path, args = []) {
@@ -143,15 +156,22 @@ async function readImage(path, args = []) {
   return data;
 }
 
+/** The reportable fields of an image, from a plain read and a DETAILED one. */
+function imageFields(data, detailed) {
+  const found = Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+  delete found.Warning; // exiftool's own remarks are not in the file
+  for (const [tag, { id, val } = {}] of Object.entries(detailed)) {
+    const [group, name] = tag.includes(":") ? tag.split(":") : ["", tag];
+    const hidden = STRUCTURAL_IMAGE.has(name) || name === "Warning";
+    // A free-text property may use any name, "Warning" included.
+    if (hidden && isFreeText(group, id)) found[name] = val;
+  }
+  return found;
+}
+
 export async function readMetadata(path, kind) {
   if (kind === "image") {
-    const [data, detailed] = await Promise.all([readImage(path), readImage(path, DETAILED)]);
-    const found = Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
-    for (const [tag, { id, val } = {}] of Object.entries(detailed)) {
-      const name = tag.split(":").pop();
-      if (STRUCTURAL_IMAGE.has(name) && !isStructural(tag, id)) found[name] = val;
-    }
-    return found;
+    return imageFields(...(await Promise.all([readImage(path), readImage(path, DETAILED)])));
   }
   const data = await ffprobe(path);
   return videoMetadata(data, await readImage(path, VIDEO_EXIFTOOL_ARGS));
@@ -293,6 +313,9 @@ const IMAGE_HARMLESS = [
   /^Trailer likely corrupted by Samsung Gallery$/,
   // MakerNotes.pm applies this base correction before reading the directory.
   /^Adjusted [\w-]+ base by [+-]?\d+$/,
+  // Photoshop.pm compares two digests after reading every resource: the IPTC
+  // was edited without refreshing it. Nothing is skipped.
+  /^IPTCDigest is not current\. XMP may be out of sync$/,
 ];
 
 // Validation also checks conventions. Only damage to the file or a metadata
@@ -328,10 +351,11 @@ function imageWarnings(data, stderr) {
 }
 
 const UNSUPPORTED_CODEC = /^Unsupported codec with id \d+ for input stream (\d+)$/;
-const MEDIA_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \((?:Audio|Video|Subtitle): [^\r\n]+\)(?:: [^\r\n]+)?(?:\r?\nConsider increasing the value for the 'analyzeduration' \(\d+\) and 'probesize' \(\d+\) options)?$/;
+const MEDIA_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \((?:Audio|Video|Subtitle|Attachment): [^\r\n]+\)(?:: [^\r\n]+)?(?:\r?\nConsider increasing the value for the 'analyzeduration' \(\d+\) and 'probesize' \(\d+\) options)?$/;
 const TIMECODE_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \(Data: [^()]*\)(?:: (?:unknown codec|unspecified size))?$/;
 
-const MEDIA_STREAM_TYPES = new Set(["audio", "video", "subtitle"]);
+// An attachment is never opened: it is counted as a field instead.
+const MEDIA_STREAM_TYPES = new Set(["audio", "video", "subtitle", "attachment"]);
 const isTimecode = (stream) => stream.codec_type === "data" && stream.codec_tag_string === "tmcd";
 
 const VIDEO_HARMLESS = [
@@ -340,7 +364,13 @@ const VIDEO_HARMLESS = [
   /^Estimating duration from bitrate, this may be inaccurate$/,
   /^Using non-standard frame rate \d+\/\d+$/,
   /^(?:Stream #\d+: )?not enough frames to estimate rate; consider increasing probesize$/,
+  // mov.c fix_timescale() falls back to the movie time scale, as for cover art.
+  // Only timing is affected; tags and streams are still read.
+  /^stream \d+, timescale not set$/,
 ];
+
+// The XMP and chapter pass over a video; data tracks are judged from ffprobe.
+const VIDEO_EXIFTOOL_HARMLESS = [/^The ExtractEmbedded option may find more tags in the media data$/];
 
 const VIDEO_DAMAGE = [
   /^(?:stream \d+, offset \S+: )?partial file\b/i,
@@ -350,7 +380,7 @@ const VIDEO_DAMAGE = [
   /^(?:Read FLV header error,|UDTA parsing failed retrying raw$)/,
 ];
 
-function videoProblem(line, streams) {
+function videoProblem(line, streams, chapters) {
   if (!line.trim()) return;
   const [, level, message] = /^(?:\[[^\]]+ @ 0x[\da-f]+\]\s*)?(?:\[(\w+)\]\s*)?([\s\S]*)$/i.exec(line.trim());
   if (/^(?:info|verbose|debug|trace)$/.test(level)) return;
@@ -363,11 +393,14 @@ function videoProblem(line, streams) {
   const timecode = TIMECODE_CODEC_PARAMETERS.exec(message);
   const index = (unsupported ?? media ?? timecode)?.[1];
   const stream = streams.find((stream) => stream.index === Number(index));
+  // A chapter title track has no codec; its titles are listed as chapters.
+  if (unsupported && chapters && stream?.codec_tag_string === "text") return;
   if (stream && ((unsupported || media) && MEDIA_STREAM_TYPES.has(stream.codec_type) ||
     (unsupported || timecode) && isTimecode(stream))) return;
   return INCOMPLETE;
 }
 
+const DATA_TRACK = "the file contains a data track that cannot be inspected; ghostfile clean removes it";
 const DAMAGED = "the file is damaged or incomplete";
 const INCOMPLETE = "the file could not be fully inspected";
 
@@ -382,13 +415,18 @@ export async function inspectFile(path, kind) {
     // Validation can discover additional tags. Keep the normal read and the
     // validation separate, sharing a process. Family 4 preserves duplicate warnings
     // and identifies duplicate fields. Family 1 identifies the directory of each field.
+    // The last two reads are the ones `read` makes, so both list the same fields.
     const { stdout, stderr, code } = await exiftoolCapture([
       "-j", "-a", "-G4:1", "-echo3", "ghostfile-validation ${status}",
       "-echo4", "ghostfile-validation", "-execute",
       "-j", "-a", "-G4", "-validate", "-Warning", "-Error",
+      "-echo3", "ghostfile-fields ${status}", "-echo4", "ghostfile-fields", "-execute",
+      "-j", "-echo3", "ghostfile-detailed ${status}", "-execute",
+      "-j", ...DETAILED,
       "-common_args", "-charset", "filename=utf8", path,
     ]);
-    const [metadataJson, readCode, validationJson] = stdout.split(/\r?\nghostfile-validation (\d+)\r?\n/);
+    const [metadataJson, readCode, validationJson, , plainJson, , detailedJson] =
+      stdout.split(/\r?\nghostfile-[a-z]+ (\d+)\r?\n/);
     let data;
     let validation;
     try {
@@ -397,8 +435,8 @@ export async function inspectFile(path, kind) {
     } catch {
       throw new Error(unreadable);
     }
-    const stderrParts = stderr.split(/^ghostfile-validation\r?$/m);
-    const validationStderr = stderrParts.length > 1 ? stderrParts.pop() : "";
+    const stderrParts = stderr.split(/^ghostfile-[a-z]+\r?$/m);
+    const validationStderr = stderrParts.length > 1 ? stderrParts.splice(1, 1)[0] : "";
     const readStderr = stderrParts.join("\n");
     const hasError = (output) => Object.keys(output).some((key) => /(?:^|:)Error$/.test(key));
     if (!data || !validation || readCode !== "0" || hasError(data) || hasError(validation) || /^Error:/im.test(stderr)) {
@@ -419,10 +457,11 @@ export async function inspectFile(path, kind) {
       !keys.some((key) => field.test(key));
     if (IMAGE_DIRECTORIES.some(skipped)) throw new Error(INCOMPLETE);
     if (!/^image\//.test(String(data["File:MIMEType"] ?? data.MIMEType))) throw new Error("not a valid image");
-    return Object.fromEntries(Object.entries(data)
-      .filter(([key]) => !/^Copy\d+:/.test(key))
-      .map(([key, value]) => [key.replace(/^[^:]*:/, ""), value])
-      .filter(([key]) => !key.includes(":") && key !== "Warning" && !STRUCTURAL_IMAGE.has(key)));
+    try {
+      return imageFields(JSON.parse(plainJson)[0], JSON.parse(detailedJson)[0]);
+    } catch {
+      throw new Error(unreadable);
+    }
   }
 
   const { stdout, stderr, code } = await ffprobeCapture(path);
@@ -436,12 +475,38 @@ export async function inspectFile(path, kind) {
   const streams = data?.streams ?? [];
   // ffprobe prints this suggestion on the next line without a log prefix.
   const diagnostics = stderr.split(/\r?\n(?!Consider increasing the value for the 'analyzeduration' )/);
-  const problems = diagnostics.map((line) => videoProblem(line, streams));
+  const chapters = Boolean(data?.chapters?.length);
+  const problems = diagnostics.map((line) => videoProblem(line, streams, chapters));
   if (problems.includes(DAMAGED)) throw new Error(DAMAGED);
-  if (streams.some((stream) => stream.codec_type === "data" && !isTimecode(stream))) {
-    throw new Error("the file contains a data track that cannot be inspected; ghostfile clean removes it");
-  }
+  // Without chapters no data track can be a chapter track.
+  if (!chapters && streams.some(isDataTrack)) throw new Error(DATA_TRACK);
   if (problems.includes(INCOMPLETE)) throw new Error(INCOMPLETE);
   if (!data?.format || streams.length === 0) throw new Error("no readable streams found");
-  return videoMetadata(data, {});
+  const found = videoMetadata(data, await inspectVideoTags(path));
+  if (Object.keys(found).some(isDataTrackKey)) throw new Error(DATA_TRACK);
+  return found;
+}
+
+/** The exiftool pass of `read` over a video, refusing whatever it could not finish. */
+async function inspectVideoTags(path) {
+  const { stdout, stderr, code } = await exiftoolCapture(
+    ["-j", ...VIDEO_EXIFTOOL_ARGS, "-Error", "-charset", "filename=utf8", path],
+  );
+  let tags;
+  try {
+    [tags] = JSON.parse(stdout);
+  } catch {
+    tags = undefined;
+  }
+  const named = (name) =>
+    Object.entries(tags ?? {}).filter(([key]) => key.split(":").pop() === name).flatMap(([, value]) => value);
+  if (!tags || code !== 0 || named("Error").length) throw new Error("the file could not be read");
+  const warnings = [
+    // XMP trouble shows up as an "XMP" field, which is counted.
+    ...named("Warning").map(imageNote).filter((message) => !/XMP/.test(message)),
+    ...stderr.split(/\r?\n/).filter((line) => line.trim()).map(imageNote),
+  ];
+  if (warnings.some((message) => matches(IMAGE_DAMAGE, message))) throw new Error(DAMAGED);
+  if (warnings.some((message) => !matches(VIDEO_EXIFTOOL_HARMLESS, message))) throw new Error(INCOMPLETE);
+  return tags;
 }
