@@ -245,6 +245,13 @@ async function planCheck(inputs) {
   return items;
 }
 
+function checkText(text) {
+  return text.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, (character) => {
+    const escaped = JSON.stringify(character).slice(1, -1);
+    return escaped === character ? `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}` : escaped;
+  });
+}
+
 async function check(items, counted, json) {
   const results = [];
   for (const { path, error: planned, staged } of items) {
@@ -266,11 +273,12 @@ async function check(items, counted, json) {
     console.log(JSON.stringify(results, null, 2));
   } else {
     for (const { file, status, fields, error } of results) {
-      if (status === "clean") console.log(`clean  ${file}`);
+      const name = checkText(file);
+      if (status === "clean") console.log(`clean  ${name}`);
       else if (status === "dirty") {
         const found = CATEGORIES.filter((category) => fields.some((field) => field.category === category));
-        console.log(`dirty  ${file}  (${found.join(", ")})`);
-      } else console.log(`error  ${file}: ${error}`);
+        console.log(`dirty  ${name}  (${found.join(", ")})`);
+      } else console.log(`error  ${name}: ${checkText(error)}`);
     }
     const count = (status) => results.filter((result) => result.status === status).length;
     console.log(`\n${results.length} checked: ${count("clean")} clean, ${count("dirty")} dirty, ${count("error")} error`);
@@ -326,6 +334,7 @@ async function clean(jobs, { remove, dryRun, force, json }) {
 }
 
 export async function main(argv) {
+  let command;
   try {
     const { values, positionals } = parseArgs({
       args: argv,
@@ -349,7 +358,8 @@ export async function main(argv) {
       console.log(JSON.parse(manifest).version);
       return 0;
     }
-    const [command, ...inputs] = positionals;
+    command = positionals[0];
+    const inputs = positionals.slice(1);
     if (values.help || !command) {
       console.log(HELP);
       return 0;
@@ -398,7 +408,7 @@ export async function main(argv) {
     // Agents parse stdout, so a --json call always answers with JSON.
     const options = argv.indexOf("--") === -1 ? argv : argv.slice(0, argv.indexOf("--"));
     if (options.includes("--json")) console.log(JSON.stringify({ error: error.message }));
-    console.error(`ghostfile: ${error.message}`);
+    console.error(`ghostfile: ${command === "check" ? checkText(error.message) : error.message}`);
     return 2;
   }
 }

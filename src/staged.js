@@ -64,7 +64,12 @@ const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
  * by a safe extension. The copy is always removed afterwards.
  */
 export async function withStagedCopy(file, use) {
-  const dir = mkdtempSync(join(tmpdir(), "ghostfile-staged-"));
+  let dir;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "ghostfile-staged-"));
+  } catch {
+    throw new Error("could not create a temporary folder for the staged file");
+  }
   const listeners = SIGNALS.map((signal) => [signal, () => {
     try {
       cleanup();

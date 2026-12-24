@@ -285,23 +285,41 @@ export async function residual(path, kind, remove) {
   return Object.keys(left).filter((key) => alwaysDropped(left, key) || remove.has(classifyKey(key)));
 }
 
-// Reader diagnostics that mean the media is damaged or the inspection is
-// incomplete. Anything else a reader says is informational.
-const PROBLEM =
-  /truncat|corrupt|malformed|invalid|damaged|incomplete|premature|unexpected|end of file|format error|\berror\b|\bbad\b|moov atom|could not|couldn't|cannot|can't|unable|failed|not installed|missing|too (small|large|many|short)|exceeds|out of range|illegal|overread|zero.length|empty|unsupported|unknown file type|suspicious/i;
+// Match failures of the image structure or its metadata reader. Warnings about
+// optional parts (maker notes, color profiles and trailers) can accompany a
+// readable image. ExifTool also reports missing recommended tags under -validate.
+const IMAGE_DAMAGE = [
+  /^(?:JPEG format error|Missing JPEG (?:SOI|SOS|EOI)|Missing PNG IEND|Bad CRC for \w+ chunk)\b/i,
+  /^(?:Truncated (?:PNG|MNG|JNG) (?:image|\w+ chunk)|Corrupted (?:PNG|MNG|JNG) image|Invalid (?:PNG|MNG|JNG) chunk size)\b/i,
+  /^(?:Truncated data|(?:PNG|MNG|JNG) image did not start with|Invalid (?:IHDR|PLTE|IDAT|IEND) chunk)\b/i,
+  /^(?:Seek error|Error seeking (?:in file|to end of file)|Error reading RIFF file|Invalid chunk length)\b/i,
+  /^(?:Bad (?:IFD0|ExifIFD|GPS) directory|Short directory size for (?:IFD0|ExifIFD|GPS)|Invalid offset for (?:IFD0|ExifIFD|GPS))\b/i,
+  /^IFD0:(?:StripOffsets|TileOffsets)(?:\+\w+)? (?:is|runs) past end of file\b/i,
+  /^(?:Invalid (?:atom|extended) size|Truncated atom header|Truncated '[^']+' data)\b/i,
+];
+
+function imageProblem(note) {
+  const message = note.replace(/^\[minor\]\s*/i, "");
+  return IMAGE_DAMAGE.some((pattern) => pattern.test(message));
+}
 
 const asList = (value) => (value === undefined ? [] : [value].flat().map(String));
-// ExifTool validation also checks metadata conventions, including recommended
-// EXIF tags that cameras and editors leave out of otherwise readable JPEGs.
-const IMAGE_NOTE = /^\[minor\]|wrong extension|^(?:Missing required \S+|Invalid value for) \w+ tag 0x[\da-f]+ /i;
-const BROKEN_IMAGE = /bad CRC|missing .*\b(?:EOI|IEND)\b/i;
+
+// At warning level, look for an actual read failure or damage to the container.
+// A codec or a probing limitation alone says nothing about container integrity.
+const VIDEO_DAMAGE = [
+  /^(?:stream \d+, offset \S+: )?partial file\b/i,
+  /^(?:file ended prematurely|unexpected end of file|premature end of file|packet corrupt|corrupt(?:ed)? (?:file|packet|header)|truncated (?:file|packet|header|atom)|moov atom not found)\b/i,
+  /^(?:error reading (?:header|packet|file)|(?:could not|failed to) read (?:the )?(?:header|packet|atom|file)|read error|input\/output error)\b/i,
+  /^(?:invalid (?:atom size|EBML (?:header|number))|EBML header parsing failed|element at .* exceeds containing master element)\b/i,
+];
 
 function videoProblem(line) {
   const prefixes = line.match(/^(?:\s*\[[^\]]*\])*/)[0];
   if (/\[(?:fatal|panic|error)\]/i.test(prefixes)) return true;
   if (/\[(?:info|verbose|debug|trace)\]/i.test(prefixes)) return false;
-  const message = line.slice(prefixes.length);
-  return /\bpartial file\b/i.test(message) || PROBLEM.test(message);
+  const message = line.slice(prefixes.length).trimStart();
+  return VIDEO_DAMAGE.some((pattern) => pattern.test(message));
 }
 
 /**
@@ -337,7 +355,7 @@ export async function inspectFile(path, kind) {
       if (/(?:^|:)Error$/.test(name)) throw new Error(unreadable);
       if (/(?:^|:)Warning$/.test(name)) warnings.push(...asList(value));
     }
-    if (warnings.some((note) => BROKEN_IMAGE.test(note) || (!IMAGE_NOTE.test(note) && PROBLEM.test(note)))) {
+    if (warnings.some(imageProblem)) {
       throw new Error(malformed);
     }
     // Some ExifTool versions use exit 1 for validation warnings.

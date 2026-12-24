@@ -526,6 +526,14 @@ test("check: videos", { skip: !hasFfmpeg }, () => {
   assert.equal(check(join(dir, "bad.mp4")).out[0].status, "error");
 });
 
+test("check: MOV with a timecode track is readable", { skip: !hasFfmpeg }, () => {
+  const video = join(scratch(), "timecode.mov");
+  ffmpeg("-f", "lavfi", "-i", "color=s=64x64:d=1", "-c:v", "mpeg4", "-timecode", "01:00:00:00", video);
+  const result = check(video, "--categories", "location");
+  assert.equal(result.out[0].status, "clean");
+  assert.equal(result.status, 0);
+});
+
 test("check: help lists the command", () => {
   const help = ghostfile("--help").stdout;
   assert.match(help, /ghostfile check/);
@@ -642,6 +650,62 @@ test("check --staged: unreadable staged file, usage errors", async () => {
   assert.equal(withPath.status, 2);
   assert.ok(JSON.parse(withPath.stdout).error);
   assert.match(ghostfile("--help").stdout, /--staged/);
+});
+
+test("check --staged: a missing temp directory produces a fixed file error", () => {
+  const repo = scratch();
+  gitIn(repo, "init", "-q");
+  writeFileSync(join(repo, "photo.jpg"), PIXEL);
+  gitIn(repo, "add", "photo.jpg");
+  const result = spawnSync(process.execPath, [bin, "check", "--staged", "--json"], {
+    cwd: repo, encoding: "utf8", env: withTemp(gitEnv, join(repo, "private-missing-temp", "nested")),
+  });
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout), [{
+    file: "photo.jpg", status: "error", error: "could not create a temporary folder for the staged file",
+  }]);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-missing-temp/);
+});
+
+test("check: control characters are escaped in text and preserved in JSON", { skip: process.platform === "win32" }, () => {
+  const repo = scratch();
+  gitIn(repo, "init", "-q");
+  const name = "photo\nclean  forged\r\t\x1b[2J\u0085\u2028.jpg";
+  const escaped = "photo\\nclean  forged\\r\\t\\u001b[2J\\u0085\\u2028.jpg";
+  const photo = join(repo, name);
+  writeFileSync(photo, PIXEL);
+  gitIn(repo, "add", "--", name);
+  for (const [args, expected, display] of [
+    [[photo], photo, join(repo, escaped)],
+    [["--staged"], name, escaped],
+  ]) {
+    const run = (...flags) => spawnSync(process.execPath, [bin, "check", ...args, ...flags], {
+      cwd: repo, encoding: "utf8", env: gitEnv,
+    });
+    const normal = run();
+    assert.equal(normal.status, 0);
+    assert.equal(normal.stdout.split(/\r?\n/)[0], `clean  ${display}`);
+    assert.doesNotMatch(normal.stdout, /[\r\t\x1b\u0085\u2028]/u);
+    const json = run("--json");
+    assert.equal(json.status, 0);
+    assert.equal(JSON.parse(json.stdout)[0].file, expected);
+  }
+
+  const invalid = ghostfile("check", join(repo, "bad\npath.txt"));
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.stderr, /bad\\npath\.txt/);
+});
+
+test("check: a Samsung Gallery trailer warning does not invalidate a JPEG", async () => {
+  const photo = join(scratch(), "samsung.jpg");
+  // Empty SEFH directory and a second footer with extra bytes, as handled by Samsung.pm.
+  const trailer = Buffer.from("5345464865000000000000000c000000534546546a756e6b0a00000053454654", "hex");
+  writeFileSync(photo, Buffer.concat([PIXEL, trailer]));
+  const [validation] = JSON.parse(await exiftool(["-j", "-validate", "-Warning", photo]));
+  assert.match(validation.Warning, /Trailer likely corrupted by Samsung Gallery/);
+  const result = check(photo, "--categories", "location");
+  assert.equal(result.out[0].status, "clean");
+  assert.equal(result.status, 0);
 });
 
 test("check: JPEG without EOI is an error despite readable fields", () => {
@@ -818,7 +882,7 @@ function fakeReader(name, source) {
 for (const kind of ["Warning", "Error", "stderr"]) {
   test(`check: reader ${kind} never exposes a diagnostic value`, { skip: process.platform === "win32" }, () => {
     const secret = "PRIVATE-caption-7b51";
-    const diagnostic = `Invalid metadata: ${secret}`;
+    const diagnostic = kind === "stderr" ? `[error] Invalid metadata: ${secret}` : `JPEG format error: ${secret}`;
     const video = kind === "stderr";
     const { cwd, env, nodeArgs } = fakeReader(video ? "ffprobe" : "exiftool", video ? `
       console.log(JSON.stringify({ format: {}, streams: [{}] }));
@@ -844,23 +908,24 @@ for (const kind of ["Warning", "Error", "stderr"]) {
   });
 }
 
-test("check: real MP4 and Matroska truncations fail even when ffprobe exits 0", { skip: !hasFfmpeg }, () => {
+test("check: real MP4, MOV and Matroska truncations fail even when ffprobe exits 0", { skip: !hasFfmpeg }, () => {
   const dir = scratch();
   for (const [extension, marker, extra] of [
     ["mp4", Buffer.from("mdat"), 0],
+    ["mov", Buffer.from("mdat"), 0],
     ["mkv", Buffer.from("1f43b675", "hex"), 4], // Matroska Cluster element ID.
   ]) {
     const full = join(dir, `full.${extension}`);
     const cut = join(dir, `cut.${extension}`);
     ffmpeg("-f", "lavfi", "-i", "testsrc2=size=32x32:rate=10", "-t", "1", "-c:v", "mpeg4",
-      ...(extension === "mp4" ? ["-movflags", "+faststart"] : []), full);
+      ...(extension === "mkv" ? [] : ["-movflags", "+faststart"]), full);
     const bytes = readFileSync(full);
     const offset = bytes.indexOf(marker);
     assert.ok(offset > 0);
     writeFileSync(cut, bytes.subarray(0, offset + extra));
     const probe = spawnSync("ffprobe", ["-v", "warning", "-show_format", "-show_streams", cut], { encoding: "utf8" });
     assert.equal(probe.status, 0, probe.stderr);
-    assert.match(probe.stderr, extension === "mp4" ? /partial file/i : /file ended prematurely/i);
+    assert.match(probe.stderr, extension === "mkv" ? /file ended prematurely/i : /partial file/i);
     const result = check(cut);
     assert.equal(result.out[0].status, "error");
     assert.equal(result.status, 1);
@@ -872,6 +937,14 @@ for (const [diagnostic, status] of [
   ["[mov,mp4 @ 0x123] stream 0, offset 0x100: partial file", "error"],
   ["[mov @ 0x123] [info] invalid dates are displayed as text", "clean"],
   ["[mov @ 0x123] [warning] deprecated pixel format used", "clean"],
+  ["[mov @ 0x123] [warning] Unsupported codec with id 0 for input stream 1", "clean"],
+  ["[mov @ 0x123] [warning] Could not find codec parameters for stream 1 (Data: none)", "clean"],
+  ["[mov @ 0x123] [warning] Estimating duration from bitrate, this may be inaccurate", "clean"],
+  ["[mov @ 0x123] [warning] not enough frames to estimate rate; consider increasing probesize", "clean"],
+  ["[mov @ 0x123] [warning] Packet corrupt (stream = 0, dts = 25600)", "error"],
+  ["[matroska @ 0x123] [warning] File ended prematurely", "error"],
+  ["[matroska @ 0x123] [warning] Error reading header", "error"],
+  ["[mov @ 0x123] [fatal] moov atom not found", "error"],
 ]) {
   test(`check: video diagnostic ${diagnostic} is ${status}`, { skip: process.platform === "win32" }, () => {
     const { cwd, env } = fakeReader("ffprobe", `
