@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { nextVersion } from "../scripts/next-version.js";
 import { classifyKey, parseCategories } from "../src/categories.js";
 import { verified } from "../src/ffmpeg-binaries.js";
 import { imageDeleteArgs } from "../src/media.js";
@@ -33,6 +34,12 @@ async function makePhoto(path) {
 }
 
 const scratch = () => mkdtempSync(join(tmpdir(), "ghostfile-test-"));
+
+test("rules.json is the same as the Python core's (npm run sync-rules)", () => {
+  const core = new URL("../../core/src/metadata_remover/rules.json", import.meta.url);
+  const copy = new URL("../src/rules.json", import.meta.url);
+  assert.equal(readFileSync(copy, "utf8"), readFileSync(core, "utf8"));
+});
 
 test("classification matches the Python core", () => {
   const cases = new URL("../../core/tests/category_cases.json", import.meta.url);
@@ -125,4 +132,10 @@ test("a downloaded binary must match its pinned checksum", () => {
   const sha256OfAbc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
   assert.equal(verified(Buffer.from("abc"), sha256OfAbc), true);
   assert.equal(verified(Buffer.from("abd"), sha256OfAbc), false);
+});
+
+test("a release gets the next patch only when the package changed", () => {
+  assert.equal(nextVersion("0.1.0", "0.1.0", false), null);
+  assert.equal(nextVersion("0.1.0", "0.1.3", true), "0.1.4");
+  assert.equal(nextVersion("0.2.0", "0.1.3", true), "0.2.0");
 });

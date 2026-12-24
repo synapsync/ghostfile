@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { promisify } from "node:util";
 
 import { FfmpegUnavailable, ffmpegPaths } from "./ffmpeg-binaries.js";
+import rules from "./rules.js";
 
 const run = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -45,7 +46,7 @@ export const exiftool = (args) =>
 
 // Only local files and only the containers behind the supported extensions, so
 // a playlist-style input cannot make ffmpeg read other files or fetch URLs.
-const GUARDS = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,asf,flv"];
+const GUARDS = rules.ffmpegInputGuards;
 
 export const ffprobe = async (path) =>
   JSON.parse(

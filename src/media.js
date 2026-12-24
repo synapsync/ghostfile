@@ -2,10 +2,11 @@ import { rm } from "node:fs/promises";
 import { extname } from "node:path";
 
 import { CATEGORIES, classifyKey } from "./categories.js";
+import rules from "./rules.js";
 import { exiftool, ffmpeg, ffprobe } from "./tools.js";
 
-const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp", ".heic", ".heif", ".gif"]);
-const VIDEO_EXTS = new Set([".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".wmv", ".flv", ".3gp"]);
+const IMAGE_EXTS = new Set(rules.imageExtensions);
+const VIDEO_EXTS = new Set(rules.videoExtensions);
 
 export function kindOf(path) {
   const extension = extname(path).toLowerCase();
@@ -16,25 +17,13 @@ export function kindOf(path) {
 
 // File system facts and encoding markers: not personal data, and they survive
 // cleaning, so reporting them would make every file look dirty.
-const STRUCTURAL_IMAGE = new Set(
-  ("SourceFile ExifToolVersion FileName Directory FileSize FileModifyDate FileAccessDate " +
-    "FileInodeChangeDate FileCreateDate FilePermissions FileType FileTypeExtension MIMEType ImageWidth " +
-    "ImageHeight BitsPerSample ColorComponents Compression Orientation XResolution YResolution " +
-    "ResolutionUnit ExifByteOrder JFIFVersion JFIFResolution ColorSpace PixelAspectRatio Duration " +
-    "AvgBitrate BitDepth ColorType Filter Interlace ImageSize Megapixels EncodingProcess " +
-    "YCbCrPositioning YCbCrSubSampling ComponentsConfiguration ExifVersion FlashpixVersion " +
-    "InteropIndex InteropVersion").split(" "),
-);
-
-const STRUCTURAL_VIDEO = new Set(
-  ("major_brand minor_version compatible_brands handler_name vendor_id encoder language filename " +
-    "nb_streams nb_programs format_name format_long_name start_time duration size bit_rate probe_score").split(" "),
-);
+const STRUCTURAL_IMAGE = new Set(rules.structuralImageKeys);
+const STRUCTURAL_VIDEO = new Set(rules.structuralVideoKeys);
 
 // The ASF/WMV muxer always writes a creation_time, using the epoch as "unknown".
 const isVideoMetadata = (key, value) =>
   !STRUCTURAL_VIDEO.has(key.toLowerCase()) &&
-  !(key.toLowerCase() === "creation_time" && String(value).startsWith("1970-01-01T00:00:00"));
+  !(key.toLowerCase() === "creation_time" && String(value).startsWith(rules.epochPlaceholder));
 
 async function readImage(path, args = []) {
   const [data = {}] = JSON.parse((await exiftool(["-j", ...args, path])) || "[]");

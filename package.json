@@ -15,7 +15,8 @@
     "node": ">=18.11"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "sync-rules": "cp ../core/src/metadata_remover/rules.json src/rules.json"
   },
   "keywords": [
     "metadata",
