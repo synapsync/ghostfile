@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 
-import { FfmpegUnavailable, ffmpegPaths } from "./ffmpeg-binaries.js";
+import { FfmpegUnavailable, ffmpegPaths, ffprobePathNoDownload } from "./ffmpeg-binaries.js";
 import rules from "./rules.js";
 
 const run = promisify(execFile);
@@ -34,9 +34,33 @@ function bundledExiftool() {
   }
 }
 
-async function call(command, args, hint) {
+/**
+ * Windows hands a program its arguments in the ANSI code page, which garbles
+ * other characters. exiftool reads them intact as UTF-8 from stdin.
+ */
+export function exiftoolInvocation(args, platform = process.platform) {
+  if (platform !== "win32" || args.every((arg) => /^[\x20-\x7e]*$/.test(arg))) return { args };
+  // -common_args is not applied from an argument file: repeat them per command.
+  const at = args.indexOf("-common_args");
+  const common = at < 0 ? [] : args.slice(at + 1);
+  const commands = (at < 0 ? args : args.slice(0, at)).flatMap((arg) => (arg === "-execute" ? [...common, arg] : [arg]));
+  // In an argument file, leading blanks are dropped and "#" starts a comment.
+  const lines = [...commands, ...common].map((arg) => (/^[#\s]/.test(arg) ? `./${arg}` : arg));
+  return { args: ["-@", "-"], input: `${lines.join("\n")}\n` };
+}
+
+function execute(command, args, input) {
+  const running = run(command, args, { maxBuffer: MAX_BUFFER, timeout: TIMEOUT_MS });
+  if (input) {
+    running.child.stdin.on("error", () => {}); // a reader that exited reports itself
+    running.child.stdin.end(input);
+  }
+  return running;
+}
+
+async function call(command, args, hint, input) {
   try {
-    const { stdout } = await run(command, args, { maxBuffer: MAX_BUFFER, timeout: TIMEOUT_MS });
+    const { stdout } = await execute(command, args, input);
     return stdout;
   } catch (error) {
     if (error.code === "ENOENT") throw new MissingTool(hint);
@@ -129,7 +153,10 @@ class ExifToolWorker {
     if (state.stdoutDone && state.stderrDone) {
       clearTimeout(state.timer);
       this.active = null;
-      if (state.status === 0) {
+      const result = { stdout: state.stdout, stderr: state.stderr, code: state.status };
+      if (state.capture) {
+        state.resolve(result);
+      } else if (state.status === 0) {
         state.resolve(state.stdout);
       } else {
         const last = state.stderr.trim().split(/\r?\n/).pop();
@@ -138,7 +165,7 @@ class ExifToolWorker {
     }
   }
 
-  execute(args) {
+  execute(args, { capture = false } = {}) {
     if (this.isDead) {
       return Promise.reject(this.fatalError ?? new Error("exiftool exited unexpectedly"));
     }
@@ -162,6 +189,7 @@ class ExifToolWorker {
       timer.unref?.();
 
       this.active = {
+        capture,
         marker,
         stdoutRe: new RegExp(`${marker}:(\\d+)\\r?\\n\\{ready${id}\\}\\r?\\n`),
         stderrRe: new RegExp(`${marker}:(\\d+)\\r?\\n`),
@@ -248,19 +276,24 @@ function registerExitHook() {
   process.once("exit", () => exiftoolWorker?.killNow());
 }
 
-export function exiftool(args) {
-  if (!canUseStayOpen(args)) {
-    return call(bundledExiftool(), ["-charset", "filename=utf8", ...args], EXIFTOOL_MISSING_HINT);
-  }
+function withExiftoolWorker(action) {
   registerExitHook();
   const task = exiftoolQueue.then(() => {
     if (!exiftoolWorker || exiftoolWorker.isDead) {
       exiftoolWorker = new ExifToolWorker();
     }
-    return exiftoolWorker.execute(args);
+    return action(exiftoolWorker);
   });
   exiftoolQueue = task.catch(() => {});
   return task;
+}
+
+export function exiftool(args) {
+  if (!canUseStayOpen(args)) {
+    const invocation = exiftoolInvocation(["-charset", "filename=utf8", ...args]);
+    return call(bundledExiftool(), invocation.args, EXIFTOOL_MISSING_HINT, invocation.input);
+  }
+  return withExiftoolWorker((worker) => worker.execute(args));
 }
 
 export async function closeExiftool() {
@@ -270,17 +303,39 @@ export async function closeExiftool() {
   if (worker) await worker.close();
 }
 
+/** Run a reader and keep stdout, stderr and the exit status, whatever they are. */
+async function capture(command, args, hint, input) {
+  try {
+    const { stdout, stderr } = await execute(command, args, input);
+    return { stdout, stderr, code: 0 };
+  } catch (error) {
+    if (error.code === "ENOENT") throw new MissingTool(hint);
+    if (typeof error.code !== "number" || error.killed || error.signal) {
+      throw new Error("the metadata reader could not finish");
+    }
+    return { stdout: error.stdout ?? "", stderr: error.stderr ?? "", code: error.code };
+  }
+}
+
+export function exiftoolCapture(args) {
+  if (canUseStayOpen(args)) {
+    return withExiftoolWorker((worker) => worker.execute(args, { capture: true }));
+  }
+  const invocation = exiftoolInvocation(["-charset", "filename=utf8", ...args]);
+  return capture(bundledExiftool(), invocation.args, EXIFTOOL_MISSING_HINT, invocation.input);
+}
+
 // Only local files and only the containers behind the supported extensions, so
 // a playlist-style input cannot make ffmpeg read other files or fetch URLs.
 const GUARDS = rules.ffmpegInputGuards;
 
-async function callVideo(name, args, hint) {
+async function callVideo(name, args, hint, runner = call) {
   try {
-    return await call(resolvedVideoPaths ? resolvedVideoPaths[name] : name, args, hint);
+    return await runner(resolvedVideoPaths ? resolvedVideoPaths[name] : name, args, hint);
   } catch (error) {
     if (!(error instanceof MissingTool) || resolvedVideoPaths) throw error;
     resolvedVideoPaths = await videoToolPaths();
-    return call(resolvedVideoPaths[name], args, hint);
+    return runner(resolvedVideoPaths[name], args, hint);
   }
 }
 
@@ -299,3 +354,19 @@ export const ffmpeg = async (input, args) =>
     ["-nostdin", "-v", "error", "-y", ...GUARDS, "-i", input, ...args],
     "ffmpeg could not run.",
   );
+
+/** Like ffprobe, but never downloads and reports warnings as well. */
+export const ffprobeCapture = async (path) => {
+  let command;
+  try {
+    command = await ffprobePathNoDownload();
+  } catch (error) {
+    if (error instanceof FfmpegUnavailable) throw new MissingTool(error.message);
+    throw error;
+  }
+  return capture(
+    command,
+    ["-v", "level+warning", ...GUARDS, "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", path],
+    "ffprobe could not run.",
+  );
+};
