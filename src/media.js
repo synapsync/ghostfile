@@ -3,7 +3,7 @@ import { extname } from "node:path";
 
 import { CATEGORIES, classifyKey } from "./categories.js";
 import rules from "./rules.js";
-import { exiftool, ffmpeg, ffprobe } from "./tools.js";
+import { exiftool, exiftoolCapture, ffmpeg, ffprobe, ffprobeCapture } from "./tools.js";
 
 const IMAGE_EXTS = new Set(rules.imageExtensions);
 const VIDEO_EXTS = new Set(rules.videoExtensions);
@@ -84,12 +84,12 @@ function exiftoolFacts(tags) {
     const [group, name] = splitTag(tag);
     if (name === "ChapterListTrackID") {
       for (const id of String(value).match(/\d+/g) ?? []) chapterTracks.add(Number(id));
-    } else if (name === "Warning") {
+    } else if (group === "ExifTool" && name === "Warning") {
       damaged ||= /XMP/.test(String(value));
     } else if (name === "XMP") {
       packet = true;
     } else if (group.startsWith("XMP")) {
-      xmp[name] ??= value;
+      xmp[name] ??= tagValue(value);
     }
   }
   // A packet that is there but did not decode must not read as clean.
@@ -103,9 +103,17 @@ function exiftoolFacts(tags) {
 const DROPPED = Symbol("dropped");
 export const alwaysDropped = (metadata, key) => Boolean(metadata[DROPPED]?.has(key));
 
+// Keys of the fields whose content was not read, so no category filter can
+// rule them out: check counts them whatever was selected.
+const OPAQUE = Symbol("opaque");
+export const isOpaque = (metadata, key) => Boolean(metadata[OPAQUE]?.has(key));
+
+const isDataTrackKey = (key) => /^data track \(stream \d+\)$/.test(key);
+
 function videoMetadata(data, exiftoolTags) {
   const found = {};
   const dropped = new Set();
+  const opaque = new Set();
   const drop = (key, value) => {
     found[key] = value;
     dropped.add(key);
@@ -114,7 +122,11 @@ function videoMetadata(data, exiftoolTags) {
     if (isVideoMetadata(key, value)) found[key] = value;
   }
   const { xmp, chapterTracks } = exiftoolFacts(exiftoolTags);
-  for (const [name, value] of Object.entries(xmp)) drop(name in found ? `XMP:${name}` : name, value);
+  for (const [name, value] of Object.entries(xmp)) {
+    const key = name in found ? `XMP:${name}` : name;
+    drop(key, value);
+    if (name === "XMP") opaque.add(key); // the packet that did not decode
+  }
 
   const chapters = data.chapters ?? [];
   chapters.forEach(({ tags = {} }, index) => {
@@ -132,6 +144,7 @@ function videoMetadata(data, exiftoolTags) {
     if (attachment) {
       const label = stream.codec_type === "attachment" ? "attachment" : "cover art";
       drop(`${label} ${suffix}`, describeAttachment(stream));
+      opaque.add(`${label} ${suffix}`);
     } else if (isDataTrack(stream) && !(chapters.length && isChapterTrack(stream, chapterTracks))) {
       drop(`data track ${suffix}`, describeDataTrack(stream));
     }
@@ -141,7 +154,7 @@ function videoMetadata(data, exiftoolTags) {
       if (isVideoMetadata(key, value)) found[`${key} ${suffix}`] = value;
     }
   }
-  return Object.defineProperty(found, DROPPED, { value: dropped });
+  return Object.defineProperties(found, { [DROPPED]: { value: dropped }, [OPAQUE]: { value: opaque } });
 }
 
 async function readImage(path, args = []) {
@@ -149,14 +162,31 @@ async function readImage(path, args = []) {
   return data;
 }
 
-async function readImageMetadata(path) {
-  const [data, detailed] = await Promise.all([readImage(path), readImage(path, DETAILED)]);
-  const found = Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
-  for (const [tag, { id, val } = {}] of Object.entries(detailed)) {
-    const [, name] = splitTag(tag);
-    if (STRUCTURAL_IMAGE.has(name) && !isStructural(tag, id)) found[name] = val;
+/** With -D, detail values are `{ id, val }`; without it they are plain values. */
+function tagValue(entry) {
+  return entry && typeof entry === "object" && "val" in entry ? entry.val : entry;
+}
+
+/** The reportable fields of an image, from a plain read and a DETAILED one. */
+function imageFields(data, detailed) {
+  const found = Object.fromEntries(Object.entries(data ?? {}).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+  // Reader diagnostics use the same names as possible file fields. Only the
+  // ExifTool group is a reader diagnostic; XMP or PNG text may use any name.
+  for (const tag of Object.keys(detailed ?? {})) {
+    const [group, name] = splitTag(tag);
+    if (group === "ExifTool" && (name === "Warning" || name === "Error")) delete found[name];
+  }
+  for (const [tag, entry] of Object.entries(detailed ?? {})) {
+    const [group, name] = splitTag(tag);
+    const hidden = STRUCTURAL_IMAGE.has(name) || name === "Warning" || name === "Error";
+    if (hidden && isFreeText(group, entry?.id)) found[name] = tagValue(entry);
   }
   return found;
+}
+
+async function readImageMetadata(path) {
+  const [data, detailed] = await Promise.all([readImage(path), readImage(path, DETAILED)]);
+  return imageFields(data, detailed);
 }
 
 export async function readMetadataWithProbe(path, kind) {
@@ -343,4 +373,232 @@ export async function residual(path, kind, remove) {
   const left = await readMetadata(path, kind);
   if (everything(remove)) return Object.keys(left);
   return Object.keys(left).filter((key) => alwaysDropped(left, key) || remove.has(classifyKey(key)));
+}
+
+// ExifTool continues reading these containers after reporting the warning.
+const IMAGE_HARMLESS = [
+  // PNG.pm reads the text/EXIF chunks; the warning is about other readers.
+  /^Text\/EXIF chunk\(s\) found after PNG IDAT \(may be ignored by some readers\)$/,
+  // Samsung.pm backs up past stray Gallery bytes and resumes parsing the trailer.
+  /^Trailer likely corrupted by Samsung Gallery$/,
+  // MakerNotes.pm applies this base correction before reading the directory.
+  /^Adjusted [\w-]+ base by [+-]?\d+$/,
+  // Photoshop.pm compares two digests after reading every resource: the IPTC
+  // was edited without refreshing it. Nothing is skipped.
+  /^IPTCDigest is not current\. XMP may be out of sync$/,
+];
+
+// Validation also checks conventions. Only damage to the file or a metadata
+// container is grounds for rejecting a warning seen exclusively in this pass.
+const IMAGE_DAMAGE = [
+  /^(?:JPEG format error|Missing JPEG (?:SOI|SOS|EOI)|Missing PNG IEND)\b/i,
+  /^Bad CRC for /i, // PNG.pm can print a blank name for a damaged chunk type.
+  /^(?:Truncated (?:PNG|MNG|JNG) (?:image|\w+ chunk)|Corrupted (?:PNG|MNG|JNG) image|Invalid (?:PNG|MNG|JNG) chunk size)\b/i,
+  /^(?:Truncated data|(?:PNG|MNG|JNG) image did not start with|Invalid (?:IHDR|PLTE|IDAT|IEND) chunk)\b/i,
+  /^(?:Seek error|Error seeking (?:in file|to end of file)|Error reading RIFF file|Invalid chunk length|Incorrect RIFF chunk size)\b/i,
+  /^(?:Bad [\w-]+ directory|Short directory size for |Invalid offset for |Bad format \(\d+\) for [\w-]+ entry \d+)\b/i,
+  /^IFD0:(?:StripOffsets|TileOffsets)(?:\+\w+)? (?:is|runs) past end of file\b/i,
+  /^(?:Invalid (?:atom|extended) size|Truncated atom header|Truncated '[^']+' data)\b/i,
+];
+
+// EXIF directories that can hold personal data: how validation names them, and
+// the family 1 keys that show the normal read got something out of them.
+const IMAGE_DIRECTORIES = [
+  { named: /\bGPS\w*\b/i, field: /(?:^|:)GPS[^:]*$/ },
+  { named: /\bExifIFD\b/, field: /(?:^|:)ExifIFD:/ },
+];
+
+const matches = (patterns, message) => patterns.some((pattern) => pattern.test(message));
+
+const imageNote = (note) => String(note).trim()
+  .replace(/^Warning:\s*/i, "").replace(/^\[minor\]\s*/i, "").replace(/ \[x\d+\]$/, "");
+
+/** Warnings or errors that ExifTool itself reported, not fields from the file. */
+function readerIssueValues(data, name) {
+  return Object.entries(data ?? {})
+    .filter(([tag]) => {
+      const [group, field] = splitTag(tag);
+      return group === "ExifTool" && field === name;
+    })
+    .map(([, entry]) => String(tagValue(entry)));
+}
+
+const hasReaderError = (data, stderr) =>
+  readerIssueValues(data, "Error").length > 0 || /^Error:/im.test(String(stderr ?? ""));
+
+function imageWarnings(data, stderr) {
+  return [
+    ...readerIssueValues(data, "Warning"),
+    ...String(stderr ?? "").split(/\r?\n/).filter((line) => line.trim()),
+  ].map(imageNote);
+}
+
+const UNSUPPORTED_CODEC = /^Unsupported codec with id \d+ for input stream (\d+)$/;
+const MEDIA_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \((?:Audio|Video|Subtitle|Attachment): [^\r\n]+\)(?:: [^\r\n]+)?(?:\r?\nConsider increasing the value for the 'analyzeduration' \(\d+\) and 'probesize' \(\d+\) options)?$/;
+const TIMECODE_CODEC_PARAMETERS = /^Could not find codec parameters for stream (\d+) \(Data: [^()]*\)(?:: (?:unknown codec|unspecified size))?$/;
+
+// An attachment is never opened: it is counted as a field instead.
+const MEDIA_STREAM_TYPES = new Set(["audio", "video", "subtitle", "attachment"]);
+const isTimecode = (stream) => stream.codec_type === "data" && stream.codec_tag_string === "tmcd";
+
+const VIDEO_HARMLESS = [
+  // These warnings concern presentation or estimates, after container parsing.
+  /^deprecated pixel format used(?:, make sure you did set range correctly)?$/,
+  /^Estimating duration from bitrate, this may be inaccurate$/,
+  /^Using non-standard frame rate \d+\/\d+$/,
+  /^(?:Stream #\d+: )?not enough frames to estimate rate; consider increasing probesize$/,
+  // mov.c fix_timescale() falls back to the movie time scale, as for cover art.
+  // Only timing is affected; tags and streams are still read.
+  /^stream \d+, timescale not set$/,
+];
+
+// The XMP and chapter pass over a video; data tracks are judged from ffprobe.
+const VIDEO_EXIFTOOL_HARMLESS = [/^The ExtractEmbedded option may find more tags in the media data$/];
+
+const VIDEO_DAMAGE = [
+  /^(?:stream \d+, offset \S+: )?partial file\b/i,
+  /^(?:file ended prematurely|unexpected end of file|premature end of file|packet corrupt|corrupt(?:ed)? (?:file|packet|header)|truncated (?:file|packet|header|atom)|moov atom not found)\b/i,
+  /^(?:error reading (?:header|packet|file)|(?:could not|failed to) read (?:the )?(?:header|packet|atom|file)|read error|input\/output error)\b/i,
+  /^(?:invalid (?:atom size|EBML (?:header|number))|EBML header parsing failed|element at .* exceeds containing master element)\b/i,
+  /^(?:Read FLV header error,|UDTA parsing failed retrying raw$)/,
+];
+
+const onlyCoverJpegs = (streams) => {
+  const jpegs = streams.filter((stream) => stream.codec_name === "mjpeg");
+  return jpegs.length > 0 && jpegs.every(isAttachment);
+};
+
+function videoProblem(line, streams, chapters) {
+  if (!line.trim()) return;
+  // The context's address is "0x..." on Linux and macOS, bare hex on Windows.
+  const [, level, message] = /^(?:\[[^\]]+ @ (?:0x)?[\da-f]+\]\s*)?(?:\[(\w+)\]\s*)?([\s\S]*)$/i.exec(line.trim());
+  if (/^(?:info|verbose|debug|trace)$/.test(level)) return;
+  if (matches(VIDEO_DAMAGE, message)) return DAMAGED;
+  if (level && level !== "warning") return INCOMPLETE;
+  if (matches(VIDEO_HARMLESS, message)) return;
+  // Codec availability for these streams does not affect container tags.
+  const unsupported = UNSUPPORTED_CODEC.exec(message);
+  const media = MEDIA_CODEC_PARAMETERS.exec(message);
+  const timecode = TIMECODE_CODEC_PARAMETERS.exec(message);
+  const index = (unsupported ?? media ?? timecode)?.[1];
+  const stream = streams.find((stream) => stream.index === Number(index));
+  // Older ffmpeg says this while decoding the picture of a cover, which is never
+  // inspected: the cover is counted as a field. Other JPEG video is not excused.
+  if (message === "EOI missing, emulating" && onlyCoverJpegs(streams)) return;
+  // A chapter title track has no codec; its titles are listed as chapters.
+  if (unsupported && chapters && stream?.codec_tag_string === "text") return;
+  if (stream && ((unsupported || media) && MEDIA_STREAM_TYPES.has(stream.codec_type) ||
+    (unsupported || timecode) && isTimecode(stream))) return;
+  return INCOMPLETE;
+}
+
+const DATA_TRACK = "the file contains a data track that cannot be inspected; ghostfile clean removes it";
+const DAMAGED = "the file is damaged or incomplete";
+const INCOMPLETE = "the file could not be fully inspected";
+
+/** Why ffprobe's output rules out a full inspection, if it does. */
+export function probeFailure(stderr, data) {
+  const streams = data?.streams ?? [];
+  // ffprobe prints this suggestion on the next line without a log prefix.
+  const diagnostics = stderr.split(/\r?\n(?!Consider increasing the value for the 'analyzeduration' )/);
+  const chapters = Boolean(data?.chapters?.length);
+  const problems = diagnostics.map((line) => videoProblem(line, streams, chapters));
+  if (problems.includes(DAMAGED)) return DAMAGED;
+  // Without chapters no data track can be a chapter track.
+  if (!chapters && streams.some(isDataTrack)) return DATA_TRACK;
+  if (problems.includes(INCOMPLETE)) return INCOMPLETE;
+}
+
+function parseImageReport(stdout) {
+  const [data] = JSON.parse(stdout || "[]");
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+  return data;
+}
+
+/**
+ * Count the metadata of a file without writing anything or downloading tools.
+ * Resolves to the reportable `{ key: value }` pairs; throws when the file is
+ * unreadable or invalid, or the reader could not complete the inspection.
+ */
+export async function inspectFile(path, kind) {
+  const unreadable = "the file could not be read";
+  if (kind === "image") {
+    // Validation can discover additional tags. Family 4 preserves duplicate
+    // warnings and identifies duplicate fields; family 1 identifies the
+    // directory of each field. The plain read matches what `read` shows.
+    const detailed = await exiftoolCapture(["-j", ...DETAILED, path]);
+    const validation = await exiftoolCapture(["-j", "-a", "-G4:1", "-validate", "-Warning", "-Error", path]);
+    const plain = await exiftoolCapture(["-j", path]);
+    let detailedData;
+    let validationData;
+    let plainData;
+    try {
+      detailedData = parseImageReport(detailed.stdout);
+      validationData = parseImageReport(validation.stdout);
+      plainData = parseImageReport(plain.stdout);
+    } catch {
+      throw new Error(unreadable);
+    }
+    const readWarnings = [
+      ...imageWarnings(detailedData, detailed.stderr),
+      ...imageWarnings({}, plain.stderr),
+    ];
+    const validationWarnings = imageWarnings(validationData, validation.stderr);
+    if (hasReaderError(detailedData, detailed.stderr) || hasReaderError(validationData, validation.stderr) ||
+      hasReaderError(plainData, plain.stderr) || detailed.code !== 0 || plain.code !== 0) {
+      throw new Error(unreadable);
+    }
+    if ([...readWarnings, ...validationWarnings].some((message) => matches(IMAGE_DAMAGE, message))) {
+      throw new Error(DAMAGED);
+    }
+    if (readWarnings.some((message) => !matches(IMAGE_HARMLESS, message))) throw new Error(INCOMPLETE);
+    // Some ExifTool versions use exit 1 for validation warnings.
+    if (validation.code !== 0 && !(validation.code === 1 && validationWarnings.length)) throw new Error(unreadable);
+    // A validation-only warning can be about the format of metadata we did read.
+    // A directory it names without any field of its own may have been skipped.
+    const keys = Object.keys(detailedData);
+    const skipped = ({ named, field }) => validationWarnings.some((message) => named.test(message)) &&
+      !keys.some((key) => field.test(key));
+    if (IMAGE_DIRECTORIES.some(skipped)) throw new Error(INCOMPLETE);
+    const mime = plainData.MIMEType ?? tagValue(detailedData["File:MIMEType"]);
+    if (!/^image\//.test(String(mime))) throw new Error("not a valid image");
+    return imageFields(plainData, detailedData);
+  }
+
+  const { stdout, stderr, code } = await ffprobeCapture(path);
+  if (code !== 0) throw new Error(unreadable);
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new Error(unreadable);
+  }
+  const failure = probeFailure(stderr, data);
+  if (failure) throw new Error(failure);
+  const streams = data?.streams ?? [];
+  if (!data?.format || streams.length === 0) throw new Error("no readable streams found");
+  const found = videoMetadata(data, await inspectVideoTags(path));
+  if (Object.keys(found).some(isDataTrackKey)) throw new Error(DATA_TRACK);
+  return found;
+}
+
+/** The exiftool pass of `read` over a video, refusing whatever it could not finish. */
+async function inspectVideoTags(path) {
+  const { stdout, stderr, code } = await exiftoolCapture(["-j", ...VIDEO_EXIFTOOL_ARGS, "-Error", path]);
+  let tags;
+  try {
+    [tags] = JSON.parse(stdout);
+    if (!tags || typeof tags !== "object" || Array.isArray(tags)) tags = undefined;
+  } catch {
+    tags = undefined;
+  }
+  if (!tags || code !== 0 || hasReaderError(tags, stderr)) throw new Error("the file could not be read");
+  const warnings = [
+    // XMP trouble shows up as an "XMP" field, which is counted.
+    ...readerIssueValues(tags, "Warning").map(imageNote).filter((message) => !/XMP/.test(message)),
+    ...stderr.split(/\r?\n/).filter((line) => line.trim()).map(imageNote),
+  ];
+  if (warnings.some((message) => matches(IMAGE_DAMAGE, message))) throw new Error(DAMAGED);
+  if (warnings.some((message) => !matches(VIDEO_EXIFTOOL_HARMLESS, message))) throw new Error(INCOMPLETE);
+  return tags;
 }
