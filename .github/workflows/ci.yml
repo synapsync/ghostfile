@@ -40,7 +40,18 @@ jobs:
 
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        # Use the same checksum-verified binaries as the CLI when a system
+        # installation is absent; Homebrew may compile Intel dependencies.
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          import { dirname, isAbsolute } from 'node:path';
+          import { ffmpegPaths } from './src/ffmpeg-binaries.js';
+          const paths = await ffmpegPaths();
+          for (const dir of new Set(Object.values(paths).filter(isAbsolute).map(dirname))) {
+            appendFileSync(process.env.GITHUB_PATH, `${dir}\n`);
+          }
+          NODE
 
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
