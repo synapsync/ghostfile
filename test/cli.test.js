@@ -182,6 +182,33 @@ test("free text under the name of a format field is still metadata", async () =>
   }
 });
 
+test("PNG free text before a format chunk is still metadata", async () => {
+  const png = join(scratch(), "before.png");
+  const words = (...values) => Buffer.concat(values.map((value) => {
+    const word = Buffer.alloc(4);
+    word.writeUInt32BE(value);
+    return word;
+  }));
+  writeFileSync(png, Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    chunk("IHDR", Buffer.concat([words(1, 1), Buffer.from([8, 3, 0, 0, 0])])),
+    // Spec allows text chunks before PLTE; a duplicate-key group hides this.
+    chunk("tEXt", Buffer.from("Palette\0Ana Palette", "latin1")),
+    chunk("PLTE", [255, 0, 0]),
+    chunk("tRNS", [128]),
+    chunk("IDAT", deflateSync(Buffer.from([0, 0]))),
+    chunk("IEND", []),
+  ]));
+
+  const found = Object.fromEntries(read(png).fields.map((field) => [field.key, field.value]));
+  assert.equal(found.Palette, "Ana Palette");
+
+  const result = ghostfile("clean", png, "--remove", "other", "--json");
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout)[0].residual, []);
+  assert.deepEqual(keys(png.replace(/(\.\w+)$/, "-clean$1")), []);
+});
+
 test("clean removes the tags exiftool -all= leaves in every TIFF page", async () => {
   const photo = join(scratch(), "scan.tif");
   writeFileSync(photo, Buffer.from(FORMAT_SAMPLES.tif, "base64"));

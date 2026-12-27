@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
 
 import { CATEGORIES, classifyKey } from "./categories.js";
@@ -34,14 +34,20 @@ const isFreeText = (group, id) =>
   FREE_TEXT_GROUP.test(group) ||
   (group.startsWith("PNG") && typeof id === "string" && !PNG_CHUNKS.has(id));
 
-/** `tag` is "Group:Name" as printed by exiftool -G1; `id` its tag ID (-D). */
+/** `tag` is "Group:Name" as printed by exiftool -G4:1; duplicates gain "CopyN:". */
+function splitTag(tag) {
+  const parts = String(tag).replace(/^Copy\d+:/, "").split(":");
+  return parts.length > 1 ? [parts[0], parts.slice(1).join(":")] : ["", parts[0]];
+}
+
+/** `tag` is "Group:Name" as printed by exiftool -G4:1; `id` its tag ID (-D). */
 function isStructural(tag, id) {
-  const [group, name] = tag.includes(":") ? tag.split(":") : ["", tag];
+  const [group, name] = splitTag(tag);
   return STRUCTURAL_IMAGE.has(name) && !isFreeText(group, id);
 }
 
 // Every tag, duplicates included, with the group and ID that say where it is from.
-const DETAILED = ["-a", "-G1", "-D"];
+const DETAILED = ["-a", "-G4:1", "-D"];
 
 // Timecode tracks are left to their "timecode" tag. Any other data track is an
 // unreadable payload (gpmd, mebx...) that clean always drops.
@@ -67,7 +73,7 @@ function describeAttachment({ codec_name: codec, tags: { filename, mimetype } = 
 
 // ffmpeg's readers miss the XMP in videos (GPS written by editing tools) and do
 // not say which track holds the chapters; exiftool does both.
-const VIDEO_EXIFTOOL_ARGS = ["-a", "-G1", "-XMP:all", "-XMP", "-ChapterListTrackID", "-Warning"];
+const VIDEO_EXIFTOOL_ARGS = ["-a", "-G4:1", "-XMP:all", "-XMP", "-ChapterListTrackID", "-Warning"];
 
 function exiftoolFacts(tags) {
   const xmp = {};
@@ -75,7 +81,7 @@ function exiftoolFacts(tags) {
   let packet = false;
   let damaged = false;
   for (const [tag, value] of Object.entries(tags)) {
-    const [group, name] = tag.split(":");
+    const [group, name] = splitTag(tag);
     if (name === "ChapterListTrackID") {
       for (const id of String(value).match(/\d+/g) ?? []) chapterTracks.add(Number(id));
     } else if (name === "Warning") {
@@ -147,7 +153,7 @@ async function readImageMetadata(path) {
   const [data, detailed] = await Promise.all([readImage(path), readImage(path, DETAILED)]);
   const found = Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
   for (const [tag, { id, val } = {}] of Object.entries(detailed)) {
-    const name = tag.split(":").pop();
+    const [, name] = splitTag(tag);
     if (STRUCTURAL_IMAGE.has(name) && !isStructural(tag, id)) found[name] = val;
   }
   return found;
@@ -202,15 +208,57 @@ export function imageDeleteArgs(tags, remove) {
   const args = [];
   let gpsBlock = false;
   for (const key of Object.keys(tags)) {
-    const [group, name] = key.includes(":") ? key.split(":") : ["", key];
+    const [group, name] = splitTag(key);
     if (["Composite", "ExifTool", "System"].includes(group) || name === "SourceFile") continue;
-    if (isStructural(key, tags[key]?.id) || !remove.has(classifyKey(key)) || !SAFE_TAG.test(key)) continue;
+    const target = group ? `${group}:${name}` : name;
+    if (isStructural(key, tags[key]?.id) || !remove.has(classifyKey(key)) || !SAFE_TAG.test(target)) continue;
+    // ExifTool cannot write a PNG text keyword that collides with a format
+    // chunk name; those are dropped from the chunks directly in cleanFile.
+    if (isPngTextCollision(group, name, tags[key]?.id)) continue;
     // Deleting tag by tag would leave GPSVersionID and the refs behind.
     if (group === "GPS") gpsBlock = true;
-    else args.push(`-${key}=`);
+    else args.push(`-${target}=`);
   }
   if (gpsBlock) args.push("-GPS:all=");
   return args;
+}
+
+const isPngTextCollision = (group, name, id) =>
+  group.startsWith("PNG") && STRUCTURAL_IMAGE.has(name) && isFreeText(group, id);
+
+function pngTextStrip(tags, remove) {
+  const strip = new Set();
+  for (const key of Object.keys(tags)) {
+    const [group, name] = splitTag(key);
+    if (isPngTextCollision(group, name, tags[key]?.id) && remove.has(classifyKey(key))) strip.add(name);
+  }
+  return strip;
+}
+
+async function stripPngTextChunks(path, keywords) {
+  const bytes = await readFile(path);
+  const signature = Buffer.from("89504e470d0a1a0a", "hex");
+  if (bytes.length < 8 || !bytes.subarray(0, 8).equals(signature)) return;
+  const kept = [signature];
+  for (let offset = 8; offset + 12 <= bytes.length; ) {
+    const length = bytes.readUInt32BE(offset);
+    const end = offset + 12 + length;
+    if (end > bytes.length) {
+      kept.push(bytes.subarray(offset));
+      break;
+    }
+    const type = bytes.toString("latin1", offset + 4, offset + 8);
+    let drop = false;
+    if (type === "tEXt" || type === "zTXt" || type === "iTXt") {
+      const data = bytes.subarray(offset + 8, offset + 8 + length);
+      const zero = data.indexOf(0);
+      const keyword = data.toString("latin1", 0, zero === -1 ? data.length : zero);
+      drop = keywords.has(keyword);
+    }
+    if (!drop) kept.push(bytes.subarray(offset, end));
+    offset = end;
+  }
+  await writeFile(path, Buffer.concat(kept));
 }
 
 // exiftool's -all= cannot drop the IFDs that hold a TIFF's image, so the tags
@@ -226,10 +274,10 @@ const TIFF_DESCRIPTIVE = new Set([
 function tiffDeleteArgs(tags) {
   return Object.keys(tags)
     .filter((key) => {
-      const [group, name] = key.split(":");
+      const [group, name] = splitTag(key);
       return /^(IFD|SubIFD)\d*$/.test(group) && TIFF_DESCRIPTIVE.has(name);
     })
-    .map((key) => `-${key}=`);
+    .map((key) => `-${splitTag(key).filter(Boolean).join(":")}=`);
 }
 
 async function videoKeptArgs(path, remove, keepSubtitles, probe) {
@@ -263,15 +311,16 @@ async function videoKeptArgs(path, remove, keepSubtitles, probe) {
 export async function cleanFile(source, target, kind, remove, { probe } = {}) {
   try {
     if (kind === "image") {
-      let args;
       if (everything(remove)) {
         const tiff = [".tif", ".tiff"].includes(extname(source).toLowerCase());
         const extra = tiff ? tiffDeleteArgs(await readImage(source, DETAILED)) : [];
-        args = ["-all=", ...extra, "-tagsfromfile", "@", "-Orientation"];
-      } else {
-        args = imageDeleteArgs(await readImage(source, DETAILED), remove);
+        await exiftool(["-all=", ...extra, "-tagsfromfile", "@", "-Orientation", "-o", target, source]);
+        return;
       }
-      await exiftool([...args, "-o", target, source]);
+      const detailed = await readImage(source, DETAILED);
+      const strip = pngTextStrip(detailed, remove);
+      await exiftool([...imageDeleteArgs(detailed, remove), "-o", target, source]);
+      if (strip.size > 0) await stripPngTextChunks(target, strip);
       return;
     }
     const keepSubtitles = [".mkv", ".webm"].includes(extname(target).toLowerCase());
