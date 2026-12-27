@@ -15,10 +15,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Temporary: GitHub cannot allocate macOS runners. Restore macOS after
-        # the blocked release; see PR #3 for the proposed runner matrix.
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [20, 22, 24]
+        # Keep Apple Silicon coverage while also testing Intel macOS and using
+        # a separate runner pool for one Node version.
+        exclude:
+          - os: macos-latest
+            node: 22
+        include:
+          - os: macos-15-intel
+            node: 22
 
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +40,18 @@ jobs:
 
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        # Use the same checksum-verified binaries as the CLI when a system
+        # installation is absent; Homebrew may compile Intel dependencies.
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          import { dirname, isAbsolute } from 'node:path';
+          import { ffmpegPaths } from './src/ffmpeg-binaries.js';
+          const paths = await ffmpegPaths();
+          for (const dir of new Set(Object.values(paths).filter(isAbsolute).map(dirname))) {
+            appendFileSync(process.env.GITHUB_PATH, `${dir}\n`);
+          }
+          NODE
 
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
