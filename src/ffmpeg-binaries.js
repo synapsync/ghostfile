@@ -77,7 +77,8 @@ async function onPath(tool) {
 
 async function locate() {
   // A system install wins: it is the one its owner keeps updated.
-  if ((await onPath("ffmpeg")) && (await onPath("ffprobe"))) {
+  const [hasFfmpeg, hasFfprobe] = await Promise.all([onPath("ffmpeg"), onPath("ffprobe")]);
+  if (hasFfmpeg && hasFfprobe) {
     return { ffmpeg: "ffmpeg", ffprobe: "ffprobe" };
   }
 

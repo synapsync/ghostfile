@@ -30,12 +30,7 @@ async function readImage(path, args = []) {
   return data;
 }
 
-export async function readMetadata(path, kind) {
-  if (kind === "image") {
-    const data = await readImage(path);
-    return Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
-  }
-  const data = await ffprobe(path);
+function extractVideoMetadata(data) {
   const found = {};
   for (const [key, value] of Object.entries(data.format?.tags ?? {})) {
     if (isVideoMetadata(key, value)) found[key] = value;
@@ -46,6 +41,20 @@ export async function readMetadata(path, kind) {
     }
   }
   return found;
+}
+
+export async function readMetadataWithProbe(path, kind) {
+  if (kind === "image") {
+    const data = await readImage(path);
+    const metadata = Object.fromEntries(Object.entries(data).filter(([key]) => !STRUCTURAL_IMAGE.has(key)));
+    return { metadata, probe: null };
+  }
+  const probe = await ffprobe(path);
+  return { metadata: extractVideoMetadata(probe), probe };
+}
+
+export async function readMetadata(path, kind) {
+  return (await readMetadataWithProbe(path, kind)).metadata;
 }
 
 export function locationOf(metadata) {
@@ -93,8 +102,8 @@ export function imageDeleteArgs(tags, remove) {
   return args;
 }
 
-async function videoKeptArgs(path, remove, keepSubtitles) {
-  const data = await ffprobe(path);
+async function videoKeptArgs(path, remove, keepSubtitles, probe) {
+  const data = probe ?? (await ffprobe(path));
   const args = [];
   const keep = (key, value) =>
     !key.includes("=") && isVideoMetadata(key, value) && !remove.has(classifyKey(key));
@@ -121,7 +130,7 @@ async function videoKeptArgs(path, remove, keepSubtitles) {
  * Write a cleaned copy of `source` to `target` (which must not exist).
  * `remove` is a Set of categories; leave it out to remove everything.
  */
-export async function cleanFile(source, target, kind, remove) {
+export async function cleanFile(source, target, kind, remove, { probe } = {}) {
   try {
     if (kind === "image") {
       const args = everything(remove)
@@ -133,7 +142,7 @@ export async function cleanFile(source, target, kind, remove) {
     const keepSubtitles = [".mkv", ".webm"].includes(extname(target).toLowerCase());
     // Data tracks (and MP4 subtitle tracks) can carry GPS telemetry: left out.
     const maps = ["-map", "0:V?", "-map", "0:a?", ...(keepSubtitles ? ["-map", "0:s?"] : [])];
-    const kept = everything(remove) ? [] : await videoKeptArgs(source, remove, keepSubtitles);
+    const kept = everything(remove) ? [] : await videoKeptArgs(source, remove, keepSubtitles, probe);
     await ffmpeg(source, [
       ...maps, "-map_metadata", "-1", ...kept, "-map_chapters", "-1",
       "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact",

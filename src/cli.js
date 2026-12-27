@@ -1,10 +1,33 @@
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 import { CATEGORIES, classifyKey, parseCategories } from "./categories.js";
-import { cleanFile, kindOf, locationOf, readMetadata, residual } from "./media.js";
-import { MissingTool } from "./tools.js";
+import { cleanFile, kindOf, locationOf, readMetadata, readMetadataWithProbe, residual } from "./media.js";
+import { closeExiftool, MissingTool } from "./tools.js";
+
+const VIDEO_CONCURRENCY = Math.max(2, Math.min(os.availableParallelism?.() ?? os.cpus().length, 4));
+
+async function runPool(items, concurrency, worker) {
+  if (items.length === 0) return;
+  let next = 0;
+  let firstError = null;
+  const count = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (!firstError && next < items.length) {
+      const item = items[next++];
+      try {
+        await worker(item);
+      } catch (error) {
+        firstError ??= error;
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (firstError) throw firstError;
+}
 
 const HELP = `ghostfile - see and remove metadata from photos and videos (runs locally)
 
@@ -80,12 +103,20 @@ async function plan(inputs, output) {
 }
 
 async function read(files, json) {
-  const results = [];
+  const results = new Array(files.length);
+  const imageItems = [];
+  const videoItems = [];
+  files.forEach(({ source }, index) => {
+    const kind = kindOf(source);
+    (kind === "image" ? imageItems : videoItems).push({ source, kind, index });
+  });
   let failed = 0;
-  for (const { source } of files) {
+  let missing = null;
+  const handle = async ({ source, kind, index }) => {
+    if (missing) return;
     try {
-      const metadata = await readMetadata(source, kindOf(source));
-      results.push({
+      const metadata = await readMetadata(source, kind);
+      results[index] = {
         file: source,
         location: locationOf(metadata),
         fields: Object.entries(metadata).map(([key, value]) => ({
@@ -93,13 +124,21 @@ async function read(files, json) {
           value,
           category: classifyKey(key),
         })),
-      });
+      };
     } catch (error) {
-      if (error instanceof MissingTool) throw error;
+      if (error instanceof MissingTool) {
+        missing ??= error;
+        throw error;
+      }
       failed += 1;
-      results.push({ file: source, error: error.message });
+      results[index] = { file: source, error: error.message };
     }
-  }
+  };
+  await Promise.allSettled([
+    runPool(imageItems, 1, handle),
+    runPool(videoItems, VIDEO_CONCURRENCY, handle),
+  ]);
+  if (missing) throw missing;
 
   if (json) {
     console.log(JSON.stringify(results, null, 2));
@@ -123,11 +162,14 @@ async function read(files, json) {
 }
 
 async function clean(jobs, { remove, dryRun, force, json }) {
-  const results = [];
+  const results = new Array(jobs.length);
   const taken = new Set();
-  for (const { source, target } of jobs) {
+  const imageItems = [];
+  const videoItems = [];
+  for (let index = 0; index < jobs.length; index += 1) {
+    const { source, target } = jobs[index];
     const result = { file: source, output: target };
-    results.push(result);
+    results[index] = result;
     try {
       const kind = kindOf(source);
       if (taken.has(target)) throw new Error("another input already writes to this output");
@@ -137,10 +179,16 @@ async function clean(jobs, { remove, dryRun, force, json }) {
         if (!dryRun) await rm(target);
       }
       if (dryRun) continue;
-
-      const before = await readMetadata(source, kind);
+      (kind === "image" ? imageItems : videoItems).push({ source, target, kind, result });
+    } catch (error) {
+      result.error = error.message;
+    }
+  }
+  const handle = async ({ source, target, kind, result }) => {
+    try {
+      const { metadata: before, probe } = await readMetadataWithProbe(source, kind);
       await mkdir(dirname(target), { recursive: true });
-      await cleanFile(source, target, kind, remove);
+      await cleanFile(source, target, kind, remove, { probe });
       result.residual = await residual(target, kind, remove);
       result.removedFields = Object.entries(before)
         .map(([key, value]) => ({ key, value, category: classifyKey(key) }))
@@ -149,7 +197,11 @@ async function clean(jobs, { remove, dryRun, force, json }) {
     } catch (error) {
       result.error = error.message;
     }
-  }
+  };
+  await Promise.all([
+    runPool(imageItems, 1, handle),
+    runPool(videoItems, VIDEO_CONCURRENCY, handle),
+  ]);
 
   if (json) {
     console.log(JSON.stringify(results, null, 2));
@@ -219,5 +271,7 @@ export async function main(argv) {
     if (argv.includes("--json")) console.log(JSON.stringify({ error: error.message }));
     console.error(`ghostfile: ${error.message}`);
     return 2;
+  } finally {
+    await closeExiftool();
   }
 }

@@ -133,3 +133,83 @@ test("a release gets the next patch only when the package changed", () => {
   assert.equal(nextVersion("0.1.0", "0.1.3", true), "0.1.4");
   assert.equal(nextVersion("0.2.0", "0.1.3", true), "0.2.0");
 });
+
+test("mixed batch preserves order and keeps working after errors", { skip: !hasFfmpeg }, async () => {
+  const root = join(scratch(), "mixed");
+  const out = `${root}_out`;
+  mkdirSync(root, { recursive: true });
+  await makePhoto(join(root, "a.jpg"));
+  writeFileSync(join(root, "b-bad.jpg"), "not a jpeg");
+  await makePhoto(join(root, "c.jpg"));
+  writeFileSync(join(root, "d-bad.mp4"), "not a video");
+  const video = join(root, "e.mp4");
+  ffmpeg(
+    "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5", "-t", "1", "-c:v", "mpeg4",
+    "-metadata", "title=Viaje", "-metadata", "location=+40.7000-074.0000/", video,
+  );
+
+  const readResult = ghostfile("read", root, "--json");
+  assert.equal(readResult.status, 1, readResult.stdout + readResult.stderr);
+  const readEntries = JSON.parse(readResult.stdout);
+  assert.deepEqual(
+    readEntries.map((entry) => entry.file),
+    ["a.jpg", "b-bad.jpg", "c.jpg", "d-bad.mp4", "e.mp4"].map((name) => join(root, name)),
+  );
+  assert.deepEqual(readEntries[0].location, { latitude: 40.7, longitude: -74 });
+  assert.deepEqual(readEntries[2].location, { latitude: 40.7, longitude: -74 });
+  assert.ok(readEntries[3].error, "corrupt video should report an error");
+  assert.deepEqual(readEntries[4].location, { latitude: 40.7, longitude: -74 });
+
+  const cleanAllResult = ghostfile("clean", root, "-o", out, "--json");
+  assert.equal(cleanAllResult.status, 1, cleanAllResult.stdout + cleanAllResult.stderr);
+  const cleanAllEntries = JSON.parse(cleanAllResult.stdout);
+  assert.deepEqual(
+    cleanAllEntries.map((entry) => entry.file),
+    ["a.jpg", "b-bad.jpg", "c.jpg", "d-bad.mp4", "e.mp4"].map((name) => join(root, name)),
+  );
+  assert.ok(cleanAllEntries[1].error, "corrupt photo should report an error");
+  assert.ok(cleanAllEntries[3].error, "corrupt video should report an error");
+  for (const name of ["a.jpg", "c.jpg", "e.mp4"]) {
+    assert.deepEqual(keys(join(out, name)), []);
+  }
+
+  const outPartial = `${root}_partial`;
+  const cleanResult = ghostfile("clean", root, "-o", outPartial, "--remove", "location", "--json");
+  assert.equal(cleanResult.status, 1, cleanResult.stdout + cleanResult.stderr);
+  const cleanEntries = JSON.parse(cleanResult.stdout);
+  assert.ok(cleanEntries[3].error, "corrupt video should report an error");
+  for (const name of ["a.jpg", "c.jpg"]) {
+    const cleaned = read(join(outPartial, name));
+    assert.equal(cleaned.location, null);
+    assert.ok(cleaned.fields.some((field) => field.key === "Artist"));
+  }
+  const cleanedVideo = read(join(outPartial, "e.mp4"));
+  assert.equal(cleanedVideo.location, null);
+  assert.ok(cleanedVideo.fields.some((field) => field.key === "title"));
+});
+
+test("tricky filenames with spaces, # and Unicode work", async () => {
+  const photo = join(scratch(), "#café photo.jpg");
+  await makePhoto(photo);
+
+  const before = read(photo);
+  assert.deepEqual(before.location, { latitude: 40.7, longitude: -74 });
+
+  const cleaned = ghostfile("clean", photo, "--json");
+  assert.equal(cleaned.status, 0, cleaned.stdout + cleaned.stderr);
+  const [{ output, residual }] = JSON.parse(cleaned.stdout);
+  assert.deepEqual(residual, []);
+  assert.deepEqual(keys(output), []);
+});
+
+test("filenames with newlines fall back cleanly from stay_open", { skip: process.platform === "win32" }, async () => {
+  const photo = join(scratch(), "line1\nline2.jpg");
+  await makePhoto(photo);
+
+  assert.deepEqual(read(photo).location, { latitude: 40.7, longitude: -74 });
+  const cleaned = ghostfile("clean", photo, "--json");
+  assert.equal(cleaned.status, 0, cleaned.stdout + cleaned.stderr);
+  const [{ output, residual }] = JSON.parse(cleaned.stdout);
+  assert.deepEqual(residual, []);
+  assert.deepEqual(keys(output), []);
+});
